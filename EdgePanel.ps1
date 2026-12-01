@@ -2069,7 +2069,7 @@ function Show-UpdateOptionsDialog {
     # ── 说明行（高度按实测）──
     # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行，
     # 视觉上像被切断（2026-12-01 目视反馈）。两排各自按实测高度排版，仍遵循 §1.3「不写死高度」。
-    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未安装' })。"
+    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未安装' })"
     $leadL2 = '选择下面的存储模式决定本次下载/部署的目标版本与占用。'
     $y = $pad
     foreach ($t in @($leadL1, $leadL2)) {
@@ -2124,7 +2124,9 @@ function Show-UpdateOptionsDialog {
         $rb.ForeColor = $clrText
         $rb.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
         if ($m.Disabled) {
-            $rb.Enabled = $false
+            # 不用 Enabled=$false：WinForms 对禁用控件走 ControlPaint.DrawStringDisabled，
+            # 绕过 ClearType，字会发虚。AutoCheck=$false 保持启用态渲染，只是点了不选中。
+            $rb.AutoCheck = $false
             $rb.ForeColor = $clrMuted
         }
         $rb.Checked = ($m.Key -eq $fallback.Mode)
