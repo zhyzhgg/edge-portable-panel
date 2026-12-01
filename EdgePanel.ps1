@@ -50,6 +50,7 @@ $runZh = Join-Path $scriptsDir 'zh-debloater\run-zh.ps1'
 . (Join-Path $scriptsDir 'core\system.ps1')
 . (Join-Path $scriptsDir 'core\pkg.ps1')
 . (Join-Path $scriptsDir 'core\status.ps1')
+. (Join-Path $scriptsDir 'core\inbox.ps1')
 # 把 WinForms 的消息泵注入 core：core 自己不引 WinForms，无头环境（单测/纯 PS 宿主）不会因此崩
 Set-UiPump { [System.Windows.Forms.Application]::DoEvents() }
 
@@ -978,7 +979,9 @@ $script:btnSlimAll  = New-Btn $gSlim 14  38 189 28 '一键瘦身' { Invoke-Actio
 $script:btnSlimOnly = New-Btn $gSlim 212 38 189 28 '仅删文件' { Invoke-Action 'SlimOnly' }
 $script:btnIniOff   = New-Btn $gSlim 14  74 189 28 '关闭组件更新' { Invoke-Action 'IniOff' }
 $script:btnIniOn    = New-Btn $gSlim 212 74 189 28 '恢复组件更新' { Invoke-Action 'IniOn' }
-[void](New-Note $gSlim 14 108 387 44 '移除语言包与 Copilot、遥测等非核心组件（保留中文/英文语言包）、关闭组件更新并启用多线程下载，核心文件不动。')
+    $script:noteSlim = New-Note $gSlim 14 108 387 44 '移除语言包与 Copilot、遥测等非核心组件（保留中文/英文语言包）、关闭组件更新并启用多线程下载，核心文件不动。'
+    # 「重新对齐」：仅在三合一模式且自检失败时显示（默认隐藏）；位置借用注释行右侧，宽度与其互补
+    $script:btnRealign = New-Btn $gSlim 212 108 189 28 '重新对齐' { Invoke-Realign } $false
 
 $gUpdate = New-Group 441 168 415 160 'Edge 更新'
 $valCurVer = New-Object System.Windows.Forms.Label
@@ -1073,7 +1076,7 @@ $script:tip.SetToolTip($script:btnRecom,   ('将内置 ' + $script:baselineCount
 
 
 # ---------------- R10：没有 Edge 包时的降级态 ----------------
-$script:pkgButtons = @($script:btnSlimAll, $script:btnSlimOnly, $script:btnIniOff, $script:btnIniOn, $script:btnClean, $script:btnBackup, $script:btnDefApps, $script:btnDefender, $script:chkMetrics)
+$script:pkgButtons = @($script:btnSlimAll, $script:btnSlimOnly, $script:btnIniOff, $script:btnIniOn, $script:btnClean, $script:btnBackup, $script:btnDefApps, $script:btnDefender, $script:chkMetrics, $script:btnRealign)
 if ($script:noPackage) {
     foreach ($b in $script:pkgButtons) {
         if ($b) { $b.Enabled = $false }
@@ -1147,6 +1150,9 @@ function Apply-Status([string]$payloadJson, [switch]$FromCache) {
     # 没有 Edge 包时不要把 EXE 目录的数字当状态显示（R10）
     if ($script:noPackage) {
         foreach ($l in @($valProg, $valProfile, $valDrm, $valIni, $valSlim, $valCache)) { $l.Text = '—'; $l.ForeColor = $clrMuted }
+        # 空目录也要把「当前版本」刷成未安装：否则切到空目录后这一行还挂着旧版本号（2026-12-01）
+        $valCurVer.Text = '当前版本：' + (Get-LocalVersion)
+        Update-StorageStatus
         return
     }
     # 统一入口：把后台/同步拿到的 {status, cacheMB} 落到界面上
@@ -1162,6 +1168,7 @@ function Apply-Status([string]$payloadJson, [switch]$FromCache) {
         $valDrm.ForeColor = if ($s.HasCdm) { $clrText } else { $clrBad }
         $valIni.Text = if ($s.IniOff) { '已关闭' } else { '开启' }
         $valIni.ForeColor = if ($s.IniOff) { $clrGo } else { $clrText }
+        Update-StorageStatus
         $valCurVer.Text = '当前版本：' + (Get-LocalVersion)
         Set-SlimAllState ($s.SlimCount -eq 0 -and $s.IniOff)
         if ($p.cacheMB) { $valCache.Text = "{0} MB" -f $p.cacheMB } else { $valCache.Text = '—' }
@@ -1507,7 +1514,7 @@ try {
     }
 }
 
-function Apply-RecommendedPolicies {
+function Apply-RecommendedPolicies([switch]$SkipConfirm) {
     # 把内嵌的推荐策略基线写成临时 .reg，经 UAC helper 直接写注册表（条数以基线文件为准）
     $baselineFile = Join-Path $scriptsDir 'EdgePolicyBaseline.json'
     if (-not (Test-Path -LiteralPath $baselineFile)) { Write-Log ('找不到策略基线：' + $baselineFile) 'err'; return }
@@ -1523,8 +1530,11 @@ function Apply-RecommendedPolicies {
     $mainCount = @($activeRecs | Where-Object { -not $_.sub }).Count
     $subCount  = @($activeRecs | Where-Object { $_.sub }).Count
 
-    $ok = Confirm-Action '应用推荐策略' ("将把推荐的 " + $mainCount + " 条主策略 + " + $subCount + " 条子键项写入注册表（同步推荐项并保留其它自定义项）。`r`n`r`n因为策略键只有管理员能写，会弹一次 UAC。继续吗？")
-    if (-not $ok) { Write-Log '已取消应用推荐策略'; return }
+    # 调用方（更新收尾 / 恢复收尾）已经问过"要不要应用"，这里不再重复确认，免得连点两次才见到 UAC
+    if (-not $SkipConfirm) {
+        $ok = Confirm-Action '应用推荐策略' ("将把推荐的 " + $mainCount + " 条主策略 + " + $subCount + " 条子键项写入注册表（同步推荐项并保留其它自定义项）。`r`n`r`n因为策略键只有管理员能写，会弹一次 UAC。继续吗？")
+        if (-not $ok) { Write-Log '已取消应用推荐策略'; return }
+    }
 
     # 从这里开始到函数结束都在忙碌态里：UAC 那段会阻塞几十秒，不锁按钮就能并发点瘦身/清理
     Set-Busy $true '写入策略…'
@@ -2021,7 +2031,166 @@ function Show-DialogCentered($dlg) {
     } catch { }
 }
 
-function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确定', [string]$cancelText = '取消', [switch]$Danger, [switch]$FocusCancel) {
+function Show-UpdateOptionsDialog {
+    <#
+      .SYNOPSIS
+        更新/部署前的选项框：说明 + 三档存储模式 + 「完成后瘦身」勾选。
+      .DESCRIPTION
+        复用既有弹窗外壳（New-DialogBase + Add-DialogFooter + Measure-TextWidthDpi），
+        与 Show-BackupDialog 保持同一套排版口径；-RunOnce 下直接返回默认值不弹窗。
+      .PARAMETER InboxUsable
+        三合一当前是否可用（版本 <= inbox、inbox 完整、有权限）。不可用时该项置灰并显示原因。
+      .OUTPUTS
+        @{ Ok; Mode = 'independent'|'linked'|'inbox'; WithSlim }
+    #>
+    param(
+        [string]$CurVer = '',
+        [string]$StableVer = '',
+        [string]$InboxVer = '',
+        [bool]$InboxUsable = $false,
+        [string]$InboxWhy = '',
+        [string]$DefaultMode = 'linked',
+        [bool]$WithSlimDefault = $false,
+        [string]$Note = '',
+        [bool]$LinkedUsable = $true,
+        [string]$LinkedWhy = '',
+        [switch]$AlwaysShow    # 仅自测用：RunOnce 下也真正构造弹窗（供 UpdateDialogSmoke 验证排版与置灰）
+    )
+    $fallback = @{ Ok = $false; Mode = $(if ($DefaultMode -in @('independent','linked','inbox')) { $DefaultMode } else { 'linked' }); WithSlim = $WithSlimDefault }
+    # 回落链：三合一不可用 → 二合一；二合一跨卷不可用 → 独立（都不是用户明确选的，别静默失败）
+    if (-not $InboxUsable -and $fallback.Mode -eq 'inbox') { $fallback.Mode = 'linked' }
+    if (-not $LinkedUsable -and $fallback.Mode -eq 'linked') { $fallback.Mode = 'independent' }
+    if ($RunOnce -and -not $AlwaysShow) { $fallback.Ok = $true; return $fallback }
+    if (-not $form -or $form.IsDisposed) { $fallback.Ok = $true; return $fallback }
+
+    $w = S 560; $pad = S 18; $inner = $w - 2 * $pad
+    $dlg = New-DialogBase '更新便携 Edge' $w
+
+    # ── 说明行（高度按实测）──
+    # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行，
+    # 视觉上像被切断（2026-12-01 目视反馈）。两排各自按实测高度排版，仍遵循 §1.3「不写死高度」。
+    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未部署' })。"
+    $leadL2 = '选择下面的存储模式决定本次下载/部署的目标版本与占用。'
+    $y = $pad
+    foreach ($t in @($leadL1, $leadL2)) {
+        $hT = Get-TextHeight $t $fontBase $inner
+        $lbT = New-Object System.Windows.Forms.Label
+        $lbT.AutoSize = $false
+        $lbT.Text = $t
+        $lbT.Font = $fontBase
+        $lbT.ForeColor = $clrText
+        $lbT.BackColor = [System.Drawing.Color]::Transparent
+        $lbT.Location = New-Object System.Drawing.Point($pad, $y)
+        $lbT.Size = New-Object System.Drawing.Size($inner, $hT)
+        $dlg.Controls.Add($lbT)
+        $y += $hT
+    }
+    $y += (S 6)
+    if ($Note) {
+        $hNote = Get-TextHeight $Note $fontSmall $inner
+        $lbNote = New-Object System.Windows.Forms.Label
+        $lbNote.AutoSize = $false
+        $lbNote.Text = $Note
+        $lbNote.Font = $fontSmall
+        $lbNote.ForeColor = $clrMuted
+        $lbNote.BackColor = [System.Drawing.Color]::Transparent
+        $lbNote.Location = New-Object System.Drawing.Point($pad, $y)
+        $lbNote.Size = New-Object System.Drawing.Size($inner, $hNote)
+        $dlg.Controls.Add($lbNote)
+        $y += $hNote
+    }
+    $y += (S 10)
+
+    # ── 三种模式：RadioButton(带文字) + 下方灰字副标题 ──
+    $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
+    $modes = @(
+        @{ Key = 'independent'; Text = '独立（各自一份文件）'; Disabled = $false
+           Sub = "各自独立文件 · 跟最新 Stable $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
+        @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
+           Sub = $(if ($LinkedUsable) { "硬链接到便携 Edge · 跟最新 Stable $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MiB" }
+                   else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
+        @{ Key = 'inbox';       Text = '三合一（省空间）'; Disabled = (-not $InboxUsable)
+           Sub = $(if ($InboxUsable) { "符号链接到系统组件 · 跟随 inbox $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MiB" }
+                   else { $(if ($InboxWhy) { $InboxWhy } else { '当前不可用' }) }) }
+    )
+    $rbW = $inner - (S 24)
+    foreach ($m in $modes) {
+        $rb = New-Object System.Windows.Forms.RadioButton
+        $rb.Text = $m.Text
+        $rb.AutoSize = $false
+        $rb.Size = New-Object System.Drawing.Size($rbW, (S 24))
+        $rb.CheckAlign = 'MiddleLeft'
+        $rb.TextAlign = 'MiddleLeft'
+        $rb.ForeColor = $clrText
+        $rb.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
+        if ($m.Disabled) {
+            $rb.Enabled = $false
+            $rb.ForeColor = $clrMuted
+        }
+        $rb.Checked = ($m.Key -eq $fallback.Mode)
+        $dlg.Controls.Add($rb)
+        switch ($m.Key) {
+            'independent' { $rbIndependent = $rb }
+            'linked'      { $rbLinked = $rb }
+            'inbox'       { $rbInbox = $rb }
+        }
+        $hSub = Get-TextHeight $m.Sub $fontSmall $rbW
+        $lbSub = New-Object System.Windows.Forms.Label
+        $lbSub.AutoSize = $false
+        $lbSub.Text = $m.Sub
+        $lbSub.Font = $fontSmall
+        $lbSub.ForeColor = $clrMuted   # 副标题统一灰字；不可用项由 RadioButton 自身置灰区分
+        $lbSub.BackColor = [System.Drawing.Color]::Transparent
+        $lbSub.Location = New-Object System.Drawing.Point(($pad + (S 24)), ($y + (S 24)))
+        $lbSub.Size = New-Object System.Drawing.Size($rbW, $hSub)
+        $dlg.Controls.Add($lbSub)
+        $y += (S 24) + $hSub + (S 10)
+    }
+
+    # ── 完成后瘦身（勾选行：glyph 与文字拆两个控件，§7.2）──
+    $y += (S 6)
+    $chk = New-Object System.Windows.Forms.CheckBox
+    $chk.Text = ''
+    $chk.AutoSize = $false
+    $chk.CheckAlign = 'MiddleCenter'
+    $chk.Size = New-Object System.Drawing.Size((S 20), (S 26))
+    $chk.Checked = $WithSlimDefault
+    $chk.ForeColor = $clrText
+    $chk.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
+    $dlg.Controls.Add($chk)
+
+    $chkLbl = New-Object System.Windows.Forms.Label
+    $chkLbl.AutoSize = $false
+    $chkLbl.Size = New-Object System.Drawing.Size(([int][math]::Max((S 96), ((Measure-TextWidthDpi '完成后执行瘦身' $fontBase) + (S 10)))), (S 26))
+    $chkLbl.TextAlign = 'MiddleLeft'
+    $chkLbl.ForeColor = $clrText
+    $chkLbl.Text = '完成后执行瘦身'
+    $chkLbl.Location = New-Object System.Drawing.Point(($pad + (S 22)), $y)
+    $chkLbl.Add_Click({ $chk.Checked = -not $chk.Checked })
+    $dlg.Controls.Add($chkLbl)
+
+    $hintSlim = New-Object System.Windows.Forms.Label
+    $hintSlim.AutoSize = $false
+    $hintSlim.TextAlign = 'MiddleLeft'
+    $hintSlim.Size = New-Object System.Drawing.Size(($inner - $chkLbl.Width - (S 30)), (S 26))
+    $hintSlim.Font = $fontSmall
+    $hintSlim.ForeColor = $clrMuted
+    $hintSlim.Text = '（瘦身会删语言包等可再下的文件）'
+    $hintSlim.Location = New-Object System.Drawing.Point(($chkLbl.Right + (S 8)), $y)
+    $dlg.Controls.Add($hintSlim)
+    $y += (S 26)
+
+    $ft = Add-DialogFooter $dlg $w ($y + (S 4)) '开始更新' 'primary' '取消'
+    $res = $dlg.ShowDialog($form)
+    $mode = if ($rbInbox -and $rbInbox.Checked) { 'inbox' }
+            elseif ($rbIndependent -and $rbIndependent.Checked) { 'independent' }
+            else { 'linked' }
+    $slim = [bool]$chk.Checked
+    try { $dlg.Dispose() } catch { }
+    if ($res -ne 'OK') { return @{ Ok = $false; Mode = $mode; WithSlim = $slim } }
+    return @{ Ok = $true; Mode = $mode; WithSlim = $slim }
+}
+function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确定', [string]$cancelText = '取消', [switch]$Danger, [switch]$FocusCancel, [string]$WarnText = '') {
     # 统一的自绘确认框（深色主题）：确定=绿色 primary；取消=secondary；-Danger 时确定变红
     if ($RunOnce) { return $true }
     if (-not $form -or $form.IsDisposed) { return $true }
@@ -2044,8 +2213,30 @@ function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确
     $lb.Location = New-Object System.Drawing.Point($pad, $pad)
     $lb.Size = New-Object System.Drawing.Size($inner, $h)
     $dlg.Controls.Add($lb)
+    # 可选红色警示行：正文下方单独一块，用于突出"会带来副作用"的说明
+    $warnBlock = 0
+    if ($WarnText) {
+        $probeW = New-Object System.Windows.Forms.Label
+        $probeW.AutoSize = $true
+        $probeW.MaximumSize = New-Object System.Drawing.Size($inner, 0)
+        $probeW.Text = $WarnText
+        $probeW.Font = $fontBase
+        $warnH = [int]$probeW.PreferredHeight
+        $probeW.Dispose()
+        if ($warnH -lt (S 16)) { $warnH = S 16 }
+        $wl = New-Object System.Windows.Forms.Label
+        $wl.AutoSize = $false
+        $wl.Text = $WarnText
+        $wl.Font = $fontBase
+        $wl.ForeColor = $clrBad
+        $wl.BackColor = [System.Drawing.Color]::Transparent
+        $wl.Location = New-Object System.Drawing.Point($pad, ($pad + $h + (S 10)))
+        $wl.Size = New-Object System.Drawing.Size($inner, $warnH)
+        $dlg.Controls.Add($wl)
+        $warnBlock = $warnH + (S 10)
+    }
     $okVariant = if ($Danger) { 'danger' } else { 'primary' }
-    $ft = Add-DialogFooter $dlg $w ($pad + $h) $okText $okVariant $cancelText
+    $ft = Add-DialogFooter $dlg $w ($pad + $h + $warnBlock) $okText $okVariant $cancelText
     if ($FocusCancel) { try { $dlg.ActiveControl = $ft.Cancel } catch { } }
     $res = $dlg.ShowDialog($form)
     try { $dlg.Dispose() } catch { }
@@ -2929,6 +3120,7 @@ function Show-PkgPickerDialog([string[]]$foundDirs, [string]$curExeDir, [string]
     if ($list.Items.Count -gt 0) { $list.SelectedIndex = $defIdx }
 
     $script:pickedBrowseDir = ''
+    $script:pickedBrowseKind = ''
     $ft = Add-DialogFooter $dlg $w ($lbY + $listH) '确定' 'primary'
     $wBrowse = [int][math]::Max((S 98), ((Measure-TextWidthDpi '浏览目录…' $fontBase) + (S 24)))
     $btnBrowse = New-DialogBtn $ft.Footer $pad (S 13) $wBrowse (S 30) '浏览目录…' 'secondary'
@@ -2937,20 +3129,34 @@ function Show-PkgPickerDialog([string[]]$foundDirs, [string]$curExeDir, [string]
         if ($gotB) {
             if (Test-PortableEdgeDir $gotB) {
                 $script:pickedBrowseDir = $gotB
+                $script:pickedBrowseKind = 'existing'
                 $dlg.DialogResult = 'OK'
                 $dlg.Close()
             } else {
-                Write-Log ('所选目录不是便携 Edge 目录：' + $gotB) 'warn'
+                # 空目录 / 只有 Data\（还没有 Edge 本体）也允许切过去：进入"未安装，可在此部署"状态，
+                # 否则用户想在别处从零装一套就没有入口了（2026-12-01 反馈）。
+                $safeB = Test-SafeDeployDir $gotB
+                if ($safeB.Ok) {
+                    $script:pickedBrowseDir = $gotB
+                    $script:pickedBrowseKind = 'deploy'
+                    $dlg.DialogResult = 'OK'
+                    $dlg.Close()
+                } else {
+                    $others = (($safeB.Others | Select-Object -First 3) -join '、')
+                    Write-Log ('所选目录既不是便携 Edge 目录、也不能在此部署（发现无关项：' + $others + '）') 'warn'
+                }
             }
         }
     })
     $res = $dlg.ShowDialog($form)
     $sel = $list.SelectedIndex
     $browsed = $script:pickedBrowseDir
+    $browsedKind = $script:pickedBrowseKind
     $script:pickedBrowseDir = ''
+    $script:pickedBrowseKind = ''
     $dlg.Dispose()
     if ($res -ne 'OK') { return $null }
-    if ($browsed) { return [pscustomobject]@{ Kind = 'existing'; Path = $browsed } }
+    if ($browsed) { return [pscustomobject]@{ Kind = $(if ($browsedKind) { $browsedKind } else { 'existing' }); Path = $browsed } }
     if ($sel -ge 0 -and $sel -lt $choices.Count) { return $choices[$sel] }
     return $null
 }
@@ -2999,6 +3205,10 @@ function Switch-PackageRoot([string]$newRoot, [switch]$CheckRunning) {
     if ($script:btnSwitchPkg) {
         Update-PathLabel
     }
+    # 空包根时 pkgButtons（依赖已有 Edge\ 的按钮）必须禁用，否则会对着空目录执行瘦身/备份
+    if ($script:pkgButtons) {
+        foreach ($b in $script:pkgButtons) { if ($b) { $b.Enabled = (-not $script:noPackage) } }
+    }
     if (-not $script:noPackage) { Save-LastPkgRoot $norm }
     # 切换目录后重置依赖旧目录的缓存态，触发新目录的必需件体检、版本复核与策略漂移体检
     $script:essentialChecked = $false
@@ -3010,6 +3220,14 @@ function Switch-PackageRoot([string]$newRoot, [switch]$CheckRunning) {
     Set-Busy $false
     Update-PolicyCount
     try { Show-PolicyDrift } catch { }
+    # 跨卷提示：二合一是硬链接、必须与系统盘同卷（三合一是符号链接，跨卷合法）
+    try {
+        $volNew = [System.IO.Path]::GetPathRoot($norm)
+        $volSys = [System.IO.Path]::GetPathRoot($env:SystemRoot)
+        if ($volNew -and $volSys -and ($volNew -ne $volSys)) {
+            Write-Log ('注意：该目录在 ' + $volNew + '，与系统盘 ' + $volSys + ' 不同卷：更新时「二合一」不可用（硬链接跨卷无效），可用「独立」或「三合一」') 'warn'
+        }
+    } catch { }
     Write-Log ('已切换目标目录：' + $norm) 'ok'
     if ($CheckRunning) { Prompt-IfEdgeRunning }
     if (-not $script:closeRequested -and -not $form.IsDisposed) { Update-StatusAsync }
@@ -3024,6 +3242,9 @@ function Invoke-SwitchPackageRoot {
     $pick = Show-PkgPickerDialog $found $exeDir $lastSaved $allowDeploy
     if ($pick -and $pick.Path) {
         Switch-PackageRoot $pick.Path -CheckRunning
+        if ($pick.Kind -eq 'deploy') {
+            Write-Log ('已切到该目录：' + $pick.Path + '（还没有 Edge 本体）。点「更新并瘦身」即可在此部署一套便携包') 'warn'
+        }
     }
 }
 
@@ -3285,7 +3506,7 @@ function Invoke-RestoreBackup([switch]$Auto) {
         else { Write-Log '请稍后点「更新并瘦身」装一套 Edge 本体' 'warn' }
     } else {
         $ans2 = $(if (Show-DialogAsk '恢复后应用策略' '要顺便把推荐策略也应用一遍吗？（会弹一次 UAC）' '应用' '暂不') { 'Yes' } else { 'No' })
-        if ($ans2 -eq 'Yes') { Apply-RecommendedPolicies }
+        if ($ans2 -eq 'Yes') { Apply-RecommendedPolicies -SkipConfirm }
     }
     if (-not $script:closeRequested -and -not $form.IsDisposed) { Update-StatusAsync }
 }
@@ -3517,6 +3738,14 @@ function Complete-Check([string]$jsonText) {
 }
 
 function Invoke-Check([bool]$silent = $false) {
+    # 测试钩子：EP_UPDATE_VERSION 直接伪造「线上版本」，跳过网络查询（配合 EP_UPDATE_URL / EP_UPDATEDRY 演练整体流程）
+    if ($env:EP_UPDATE_VERSION) {
+        $script:latestInfo = [pscustomobject]@{ version = [string]$env:EP_UPDATE_VERSION; download_url = [string]$env:EP_UPDATE_URL }
+        Write-Log ('测试钩子：线上版本强制为 ' + $script:latestInfo.version + '（不查询网络）') 'warn'
+        if (-not $silent) { $lblHint.Text = '就绪' }
+        Set-UpdateHighlight $true
+        return
+    }
     if ($script:chkHandle) { Write-Log '正在检查中，请稍候…' 'warn'; return }
     $script:chkSilent = $silent
     if ($silent) {
@@ -3605,14 +3834,92 @@ function Invoke-CheckSync {
     }
 }
 
-function Invoke-UpdateNow([bool]$withSlim = $false) {
+function Update-StorageStatus {
+    # 主界面「重新对齐」按钮：仅"三合一模式且自检失败"时出现，平时隐藏不占版面
+    if (-not $script:btnRealign) { return }
+    $show = $false; $tipText = ''
+    $label = '重新对齐'
+    try {
+        if (-not $script:noPackage -and $pkgRoot) {
+            $edgeRootR = Join-Path $pkgRoot 'Edge'
+            if (Test-Path -LiteralPath $edgeRootR) {
+                $integR = Test-EdgeInboxIntegrity -EdgeDir $edgeRootR
+                if ($integR.mode -eq 'inbox' -and -not $integR.ok) {
+                    $show = $true; $tipText = $integR.reason
+                    if ($integR.reason -match '版本已变') { $label = '重新对齐（需更新）' }
+                }
+            }
+        }
+    } catch { $show = $false }
+    if ($script:btnRealign.Text -ne $label) { $script:btnRealign.Text = $label }
+    if ($script:btnRealign.Visible -ne $show) { $script:btnRealign.Visible = $show }
+    if ($show) { try { $script:tip.SetToolTip($script:btnRealign, $tipText) } catch { } }
+    if ($script:noteSlim) {
+        $wantW = if ($show) { S 189 } else { S 387 }
+        if ($script:noteSlim.Width -ne $wantW) { $script:noteSlim.Width = $wantW }
+    }
+}
+
+function Invoke-Realign {
+    # 三合一失效后的修复入口：同版本断链直接重链；版本漂移则走更新流程到 inbox 版本
+    if ($script:noPackage -or -not $pkgRoot) { Write-Log '没有便携 Edge，无需对齐' 'warn'; return }
+    $edgeRootR = Join-Path $pkgRoot 'Edge'
+    $integ = Test-EdgeInboxIntegrity -EdgeDir $edgeRootR
+    if ($integ.mode -ne 'inbox') { Write-Log '当前不是三合一模式，无需对齐' 'warn'; return }
+    if ($integ.ok) { Write-Log '三合一状态正常，无需对齐' 'ok'; Update-StorageStatus; return }
+    if ($integ.reason -match '版本已变') {
+        $msgGo = '系统组件已更新到 ' + $integ.inboxVersion + '，但便携 Edge 仍在 ' + $integ.deployedVersion + '。' +
+                 "`r`n`r`n" + '本次将把便携 Edge 更新到 ' + $integ.inboxVersion +
+                 '（需下载上游包，约 300–460 MB），随后重新建立三合一链接。' + "`r`n`r`n" + '继续吗？'
+        $okGo = Show-DialogAsk '需要先更新便携 Edge' $msgGo '开始对齐' '取消' -FocusCancel
+        if (-not $okGo) { Write-Log '已取消重新对齐'; return }
+        Invoke-UpdateNow $false -ForceInbox
+        Update-StorageStatus
+        return
+    }
+    # 260+ 文件的链接操作不放 UI 线程（GUI 规范 §5）：拉自身的 -RunOnce AlignNow 子进程，父进程只轮询
+    $selfExe = $env:EP_EXEPATH
+    if (-not $selfExe -or -not (Test-Path -LiteralPath $selfExe)) {
+        Write-Log '拿不到面板 EXE 路径，无法后台对齐；请重开面板再试' 'err'
+        return
+    }
+    Set-Busy $true '重新对齐…'
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $selfExe
+        $psi.Arguments = '-RunOnce AlignNow'
+        $psi.UseShellExecute = $false
+        $psi.WorkingDirectory = $pkgRoot
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables['EP_TEST_PKGROOT'] = $pkgRoot
+        $psi.EnvironmentVariables['EP_NO_PROMPT'] = '1'
+        $psi.EnvironmentVariables['EP_NO_PANEL_PROBE'] = '1'
+        if ($env:EP_RUNTIME) { $psi.EnvironmentVariables['EP_RUNTIME'] = $env:EP_RUNTIME }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $swR = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $proc.HasExited) {
+            if ($script:closeRequested -or $form.IsDisposed) { try { $proc.Kill() } catch { }; break }
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.Application]::DoEvents()
+            try { $lblHint.Text = ('重新对齐中… 已 ' + [int]$swR.Elapsed.TotalSeconds + ' 秒（界面仍可用）') } catch { }
+            if ($swR.Elapsed.TotalSeconds -gt 180) { try { $proc.Kill() } catch { }; Write-Log '对齐超时，已中止' 'err'; break }
+        }
+        if ($proc.HasExited -and $proc.ExitCode -eq 0) { Write-Log '重新对齐完成' 'ok' }
+        elseif ($proc.HasExited) { Write-Log ('重新对齐返回码 ' + $proc.ExitCode + '，详见日志') 'warn' }
+    } catch { Write-Log ('重新对齐异常：' + $_.Exception.Message) 'err' }
+    finally { Set-Busy $false }
+    Update-StorageStatus
+}
+
+function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
     # 测试钩子：EP_UPDATE_URL 指向本地 zip 时可演练下载/解压（配合 EP_UPDATEDRY=1 不落盘）
     if ($env:EP_UPDATE_URL) {
         $script:latestInfo = [pscustomobject]@{ version = $env:EP_UPDATE_VERSION; download_url = $env:EP_UPDATE_URL }
     }
     $dry = ($env:EP_UPDATEDRY -eq '1')
-    if (-not $script:latestInfo) { Write-Log '请先点「检查更新」' 'warn'; return }
-    $target = $script:latestInfo
+    if (-not $script:latestInfo -and -not $ForceInbox) { Write-Log '请先点「检查更新」' 'warn'; return }
+    $target = if ($ForceInbox) { $null } else { $script:latestInfo }
     $local = Get-LocalVersion
     if ($target.version -eq $local) { Write-Log '已经是最新版本，无需更新' 'ok'; return }
     if ($script:noPackage -and -not $dry) {
@@ -3626,9 +3933,77 @@ function Invoke-UpdateNow([bool]$withSlim = $false) {
             return
         }
     }
+    # ── 存储模式选择（决定本次下载/部署的目标版本：三合一下 inbox.ver，其它模式下载最新 Stable）──
+    $storageMode = 'linked'
     if (-not $RunOnce) {
-        $ans = $(if (Show-DialogAsk '确认更新 Edge' (("将把 Edge 本体从 " + $local + " 更新到 " + $target.version + "。" + "`r`n`r`n" + "过程：关闭本包 Edge → 下载 → 解压 → 覆盖程序文件（保留你的便携配置）→ 删除旧版本目录。" + "`r`n`r`n" + $(if ($withSlim) { "更新完成后会自动执行「一键瘦身 + 关闭组件更新」。" } else { "本次只更新程序文件，瘦身需要你另行点击。" }) + "`r`n`r`n继续吗？")) '开始更新' '取消') { 'Yes' } else { 'No' })
-        if ($ans -ne 'Yes') { Write-Log '已取消更新'; return }
+        $bkKeepTxt = try { [string](Normalize-Keep (Get-BackupCfg).keep) } catch { '3' }
+        $noteBk = ('更新前会自动备份用户数据（按保留份数 ' + $bkKeepTxt + ' 份清理更早的备份包）。')
+
+        # 三合一可用性：版本不得高于 inbox（严禁向下跨版本降级），且 inbox 必须完整
+        $inboxInfo = Get-InboxInfo
+        $inboxVer = if ($inboxInfo.complete) { [string]$inboxInfo.version } else { '' }
+        $inboxUsable = $false
+        $isAdmin = Test-PanelAdmin   # 写 Program Files + 建符号链接都需要管理员，先判掉，别让用户下完包才失败
+        $inboxWhy = ''
+        if (-not $inboxInfo.complete) {
+            $inboxWhy = '当前不可用：系统 inbox 组件不完整（' + $inboxInfo.reason + '）'
+        } elseif (-not $isAdmin) {
+            $inboxWhy = '当前不可用：需要管理员权限（要往 Program Files 写运行时并建符号链接）'
+        } elseif (-not $inboxVer) {
+            $inboxWhy = '当前不可用：读不到系统 inbox 版本'
+        } else {
+            $vLocal = $null; $vInbox = $null
+            try { if ($local) { $vLocal = [version]$local }; $vInbox = [version]$inboxVer } catch { }
+            if ($vLocal -and $vInbox -and ($vLocal -gt $vInbox)) {
+                $inboxWhy = ('当前不可用：便携 Edge ' + $local + ' 高于系统 inbox ' + $inboxVer +
+                             '。如需切换三合一，请先暂停更新便携 Edge，待系统后续累积更新使 inbox ≥ ' + $local + ' 后再启用。')
+            } else {
+                $inboxUsable = $true
+            }
+        }
+
+        # 卷判定：二合一靠硬链接，必须与系统盘同卷；三合一是符号链接，跨卷合法（2026-12-01）
+        $sysVol = ''; $pkgVol = ''
+        try { $sysVol = [System.IO.Path]::GetPathRoot($env:SystemRoot) } catch { }
+        try { $pkgVol = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($pkgRoot)) } catch { }
+        $linkedUsable = $true; $linkedWhy = ''
+        if (-not $isAdmin) {
+            $linkedUsable = $false
+            $linkedWhy = '当前不可用：需要管理员权限（运行时目录在 Program Files）'
+        }
+        if ($isAdmin -and $sysVol -and $pkgVol -and ($pkgVol -ne $sysVol)) {
+            $linkedUsable = $false
+            $linkedWhy = ('当前不可用：二合一要求与系统盘同卷（面板在 ' + $pkgVol + '，系统盘 ' + $sysVol + '）；跨卷只能整份复制，约 +521 MiB')
+        }
+        $pkg0 = $null
+        $lastStorage = Get-StorageCfg
+        $stableShown = if ($target) { $target.version } else { $inboxVer }
+        $defaultMode = if ($ForceInbox) { 'inbox' } else { $lastStorage.mode }
+        if ($ForceInbox -and $inboxVer -and $inboxUsable) {
+            $pkg0 = Resolve-EdgePackageByVersion -Version $inboxVer
+            if ($pkg0.ok) { $target = [pscustomobject]@{ version = $inboxVer; download_url = $pkg0.url } }
+            else { Write-Log ('重新对齐所需的上游包取不到（' + $pkg0.reason + '）') 'err'; return }
+        }
+        $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
+                 -InboxUsable $inboxUsable -InboxWhy $inboxWhy -DefaultMode $defaultMode `
+                 -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy
+        if (-not $opt.Ok) { Write-Log '已取消更新'; return }
+        $storageMode = $opt.Mode
+        $withSlim = [bool]$opt.WithSlim
+
+        if ($storageMode -eq 'inbox') {
+            # 目标版本必须锁定为 inbox 版本：用最新 Stable 会被下面的版本护栏拦下，三合一永远进不去
+            # 弹窗前若已取过同一版本，直接复用（避免重复打 API）
+            $pkg = if ($pkg0 -and $pkg0.ok -and $pkg0.version -eq $inboxVer) { $pkg0 } else { Resolve-EdgePackageByVersion -Version $inboxVer }
+            if (-not $pkg.ok) {
+                Write-Log ('三合一已跳过（' + $pkg.reason + '）；本次按二合一处理') 'warn'
+                $storageMode = 'linked'
+            } else {
+                Write-Log ('已选择三合一：本次部署 ' + $inboxVer + '（与系统组件同版本）')
+                $target = [pscustomobject]@{ version = $inboxVer; download_url = $pkg.url }
+            }
+        }
+        Write-Log ('存储模式：' + $storageMode)
     }
     Set-Busy $true '更新中…'
     $temp = Join-Path $env:TEMP ('edge-update-' + (Get-Date).ToString('HHmmss'))
@@ -3734,7 +4109,7 @@ function Invoke-UpdateNow([bool]$withSlim = $false) {
                 Start-Sleep -Milliseconds 120
                 try { [System.Windows.Forms.Application]::DoEvents() } catch { }
                 $secNow = [int]((Get-Date) - $exT0).TotalSeconds
-                try { $lblHint.Text = ('解压中… 已 ' + $secNow + ' 秒（界面仍可用）'); $form.Refresh() } catch { }
+                try { $lblHint.Text = ('解压中… 已 ' + $secNow + ' 秒'); $form.Refresh() } catch { }
             }
             [void]$exPs.EndInvoke($exHandle)      # 内层抛的异常会在这里冒出来
         } catch {
@@ -3916,6 +4291,30 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                 Write-Log '提示：AppContainer 目录权限未能自动补齐。若以后出现「能开但全白屏」，请以管理员身份运行：' 'warn'
                 Write-Log ('  icacls "' + $edgeRoot + '" /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)"') 'warn'
             }
+            # ── 运行时 / 便携 Edge 的存储模式同步（必须在瘦身之前：瘦身会删掉 msedgewebview2.exe 与 zh-TW.pak）──
+            try {
+                $relList = Get-RuntimeRelList
+                if ($storageMode -eq 'linked') {
+                    $rr = Invoke-RuntimeHardLinkSync -EdgeDir $edgeRoot -Version $new -ProfileRel $relList -FallbackDir (Join-Path $edgeRoot $new)
+                    if ($rr.ok) { Write-Log ('运行时已联动便携 Edge：硬链接 ' + $rr.linked + ' 个、补副本 ' + $rr.fallbackCopied + ' 个') 'ok' }
+                    else { Write-Log ('运行时联动未完成（' + $rr.reason + '）；WebView2 保持原样') 'warn' }
+                } elseif ($storageMode -eq 'inbox') {
+                    $ri = Invoke-RuntimeInboxAlign -Version $new -ProfileRel $relList
+                    if ($ri.ok) { Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok' }
+                    else { Write-Log ('运行时三合一未完成（' + $ri.reason + '）；保持现状') 'warn' }
+                    $re = Invoke-EdgeInboxAlign -EdgeDir $edgeRoot
+                    if ($re.ok) { Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok' }
+                    else {
+                        Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；本次按二合一保留') 'warn'
+                        $storageMode = 'linked'
+                    }
+                } else {
+                    Write-Log '独立模式：不做联动（若原来已是链接/三合一，需手动还原为完整副本）' 'warn'
+                }
+                Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
+            } catch {
+                Write-Log ('存储模式同步异常（不影响使用）：' + $_.Exception.Message) 'warn'
+            }
             if ($withSlim) {
                 Write-Log '更新完成，接着执行「一键瘦身 + 关闭组件更新」…'
                 $rs = Invoke-Ps $edgeTune @('-Action', 'SlimAll', '-Quiet', '-Root', $pkgRoot)
@@ -3949,7 +4348,7 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
             Write-Log '本地暂无策略键（自测模式跳过弹窗询问）'
         } else {
             $ansPol = $(if (Show-DialogAsk '更新后应用策略' '更新完成。本地还没有推荐策略，现在应用吗？（会弹一次 UAC）' '应用' '暂不') { 'Yes' } else { 'No' })
-            if ($ansPol -eq 'Yes') { Apply-RecommendedPolicies }
+            if ($ansPol -eq 'Yes') { Apply-RecommendedPolicies -SkipConfirm }
             else { Write-Log '稍后可点「应用推荐策略」手动应用' 'warn' }
         }
         # F9：覆盖成功后（含复核）才把新结构写回基线；中途回滚则保持旧基线
@@ -4596,6 +4995,35 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             }
             Start-AutoClose 3000
         }
+        'AlignNow' {
+            # 自测/子进程用：对当前包根做一次三合一重新对齐（浏览器 + 运行时）
+            $edA = Join-Path $pkgRoot 'Edge'
+            $integA = Test-EdgeInboxIntegrity -EdgeDir $edA
+            if ($integA.mode -ne 'inbox') { Write-Log '当前不是三合一模式，跳过对齐' 'warn' }
+            else {
+                $relA = Get-RuntimeRelList
+                $reA = Invoke-EdgeInboxAlign -EdgeDir $edA
+                if ($reA.ok) { Write-Log ('便携 Edge 已重新对齐：' + $reA.linked + ' 个文件') 'ok' }
+                else { Write-Log ('便携 Edge 对齐失败（' + $reA.reason + '）') 'warn' }
+                $riA = Invoke-RuntimeInboxAlign -Version $integA.deployedVersion -ProfileRel $relA
+                if ($riA.ok) { Write-Log ('运行时已重新对齐：' + $riA.linked + ' 个文件') 'ok' }
+                else { Write-Log ('运行时对齐失败（' + $riA.reason + '）') 'warn' }
+            }
+        }
+        'UpdateDialogSmoke' {
+            # 自测：构造「更新选项」弹窗 → 1.5 秒后自动关掉 → 记录构造结果（不点任何业务按钮）
+            $t3 = New-Object System.Windows.Forms.Timer
+            $t3.Interval = 1500
+            $t3.Add_Tick({ $t3.Stop(); foreach ($f3 in @([System.Windows.Forms.Application]::OpenForms)) { try { $f3.Close() } catch { } } })
+            $t3.Start()
+            try {
+                $smokeLinked = -not ($env:EP_SMOKE_LINKED -eq '0')
+                $r3 = Show-UpdateOptionsDialog -CurVer '158.0.4370.45' -StableVer '999.0.0.1' -InboxVer (Get-InboxVersion) -InboxUsable $false -InboxWhy '自测：三合一不可用示例' -DefaultMode 'linked' -WithSlimDefault $true -Note '自测备注：更新前会备份' -LinkedUsable $smokeLinked -LinkedWhy '自测：二合一跨卷不可用示例' -AlwaysShow
+                Write-Log ('更新弹窗冒烟：构造成功 Mode=' + $r3.Mode + ' WithSlim=' + $r3.WithSlim + ' LinkedUsable=' + $smokeLinked) 'ok'
+            } catch {
+                Write-Log ('更新弹窗冒烟失败：' + $_.Exception.Message) 'err'
+            } finally { try { $t3.Stop(); $t3.Dispose() } catch { } }
+        }
                 'HighlightTest' { Set-UpdateHighlight $true; Start-AutoClose 15000 }
                 'UpdateDry'  { Invoke-UpdateNow }
                 'UpdateDrySlim' { Invoke-UpdateNow $true }
@@ -4611,13 +5039,6 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
 
 $form.ResumeLayout($false)
 [void]$form.ShowDialog()
-
-
-
-
-
-
-
 
 
 

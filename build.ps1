@@ -45,6 +45,7 @@ $resources = [ordered]@{
     'core\system.ps1'                      = 'app/core/system.ps1'
     'core\pkg.ps1'                         = 'app/core/pkg.ps1'
     'core\status.ps1'                      = 'app/core/status.ps1'
+    'core\inbox.ps1'                         = 'app/core/inbox.ps1'
     'ui\log-view.ps1'                      = 'app/ui/log-view.ps1'
     '_Common.ps1'                          = 'app/_Common.ps1'
     'EdgeTune.ps1'                         = 'app/EdgeTune.ps1'
@@ -92,7 +93,42 @@ foreach ($rel in $resources.Keys) {
     }
 }
 Write-Host '预检通过：全部 .ps1 均为 UTF-8 BOM 且语法无误' -ForegroundColor DarkGray
+# ---- 预检：运行时 29 文件清单必须与 webview2-lite 的 lite.json 一致 ----
+# 两份清单手工维护（面板自包含，不引用对方仓库），已经漂移过一次；构建期硬校验，避免再次出错。
+try {
+    $siblingProfile = Join-Path (Split-Path -Parent $src) 'webview2-lite\build\profiles\lite.json'
+    if (Test-Path -LiteralPath $siblingProfile) {
+        $panelInbox = Join-Path $src 'core\inbox.ps1'
+        $inboxText = [System.IO.File]::ReadAllText($panelInbox, [System.Text.Encoding]::UTF8)
+        $mList = [regex]::Match($inboxText, '(?s)function Get-RuntimeRelList.*?return @\((.*?)\r?\n    \)')
+        if (-not $mList.Success) { throw '清单一致性校验：在 core\inbox.ps1 里找不到 Get-RuntimeRelList 的清单块' }
+        $panelRels = @([regex]::Matches($mList.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+        $json = [System.IO.File]::ReadAllText($siblingProfile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        $coreRels = @($json.files | ForEach-Object { $_.rel } | Sort-Object)
+        $onlyJson = @($coreRels | Where-Object { $panelRels -notcontains $_ })
+        $onlyPanel = @($panelRels | Where-Object { $coreRels -notcontains $_ })
+        if (($onlyJson.Count -gt 0) -or ($onlyPanel.Count -gt 0) -or ($panelRels.Count -ne $coreRels.Count)) {
+            throw ('清单一致性校验失败：面板 ' + $panelRels.Count + ' 条 / lite.json ' + $coreRels.Count + ' 条' +
+                   [Environment]::NewLine + '  仅在 lite.json：' + ($onlyJson -join ', ') +
+                   [Environment]::NewLine + '  仅在面板：' + ($onlyPanel -join ', '))
+        }
+        Write-Host ('清单一致性通过：面板与 lite.json 同为 ' + $panelRels.Count + ' 条') -ForegroundColor DarkGray
+    } else {
+        Write-Host '跳过清单一致性校验（同级目录没有 webview2-lite 仓库）' -ForegroundColor DarkGray
+    }
+} catch {
+    if ($_.Exception.Message -like '清单一致性*') { throw }
+    Write-Warning ('清单一致性校验异常（已跳过）：' + $_.Exception.Message)
+}
 
+# ---- 构建宿主提示：.NET 8 (pwsh 7) 与 .NET Framework (powershell 5.1) 的 DeflateStream
+#      实现不同，同样的源码两条产物体积稳定相差约 13.8 KB（连未改动的 7za.exe 都均匀涨 ~2%）。
+#      正式发布统一用 powershell 5.1 构建（更小，且与面板实际运行环境一致）。
+if ($PSVersionTable.PSEdition -ne 'Desktop') {
+    Write-Warning ('当前构建宿主是 ' + $PSVersionTable.PSEdition + ' ' + $PSVersionTable.PSVersion +
+        '（.NET ' + [string]$PSVersionTable.PSVersion.Major + '.x）。' +
+        '用 powershell.exe（5.1 / .NET Framework）构建的产物会小约 13.8 KB；正式发布请用 5.1。')
+}
 # ---- 版本号 + 单源一致性校验（B7）----
 $text = [System.IO.File]::ReadAllText($hostCs, [System.Text.Encoding]::UTF8)
 $epText = [System.IO.File]::ReadAllText((Join-Path $src 'EdgePanel.ps1'), [System.Text.Encoding]::UTF8)
@@ -122,6 +158,23 @@ if ($Bump) {
     Write-Host ("版本号：{0} → {1}" -f $old, $new) -ForegroundColor Yellow
 } else {
     Write-Host ("版本号：{0}（未变动）" -f $old) -ForegroundColor DarkGray
+}
+
+# AssemblyFileVersion 必须与 ResourceVersion 末段同步 —— 否则右键属性里的"文件版本"
+# 会停在旧构建号，与 ResourceVersion 对不上，排障/交接时误导（.311→.324 就漏了 13 次）。
+$resTail = ($new -split '\.')[-1]
+$expectFileVer = $mEpVer.Groups[1].Value + '.' + $resTail
+$mFileVer = [regex]::Match($text, 'AssemblyFileVersion\("([^"]+)"\)')
+if (-not $mFileVer.Success) { throw '版本号校验失败：Host.cs 里没找到 AssemblyFileVersion' }
+$curFileVer = $mFileVer.Groups[1].Value
+if ($curFileVer -ne $expectFileVer) {
+    if ($Bump) {
+        $text = $text.Replace('AssemblyFileVersion("' + $curFileVer + '")', 'AssemblyFileVersion("' + $expectFileVer + '")')
+        [System.IO.File]::WriteAllText($hostCs, $text, (New-Object System.Text.UTF8Encoding($true)))
+        Write-Host ("文件版本号：{0} → {1}" -f $curFileVer, $expectFileVer) -ForegroundColor Yellow
+    } else {
+        throw ('版本号校验失败：AssemblyFileVersion=' + $curFileVer + '，应为 ' + $expectFileVer + '（跑一次 -Bump 会自动同步，或手工改 build\Host.cs）')
+    }
 }
 
 # ---- 输出路径（默认本目录 Edge面板.exe，不写死个人盘符）----

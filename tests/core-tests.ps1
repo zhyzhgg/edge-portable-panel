@@ -53,6 +53,7 @@ New-Item -ItemType Directory -Force -Path $env:EP_RUNTIME | Out-Null
 . (Join-Path $Repo 'core\paths.ps1')
 . (Join-Path $Repo 'core\system.ps1')
 . (Join-Path $Repo 'core\pkg.ps1')
+. (Join-Path $Repo 'core\inbox.ps1')
 
 # 日志静默：单元测试不需要刷屏，但要能断言顺序
 $script:captured = New-Object System.Collections.ArrayList
@@ -391,6 +392,65 @@ if (Want 'cleaner') {
     Assert-True 'cleaner' 'Brief 保留「清理前」' (@($texts | Where-Object { $_ -like '清理前*' }).Count -eq 1) ($texts -join ' / ')
     Assert-True 'cleaner' 'Brief 保留「实际释放」' (@($texts | Where-Object { $_ -like '实际释放*' }).Count -eq 1) ($texts -join ' / ')
     Assert-True 'cleaner' 'Brief 过滤掉扩展 Top5 明细' (@($texts | Where-Object { $_ -like '*Bitwarden*' }).Count -eq 0) ($texts -join ' / ')
+}
+
+# =====================================================================
+# 组 inbox —— 三合一链接（-CreateMissing / -WhatIf 计数 / 清单一致性）
+# =====================================================================
+if (Want 'inbox') {
+    Write-Host ''
+    Write-Host '--- 组 inbox ---' -ForegroundColor DarkCyan
+
+    # 清单：29 条、无重复、<ver> 占位符只出现一次
+    $rels = Get-RuntimeRelList
+    Assert-Eq 'inbox' '运行时清单 29 条' 29 @($rels).Count
+    Assert-True 'inbox' '清单无重复项' (@($rels | Sort-Object -Unique).Count -eq 29)
+    Assert-Eq 'inbox' '<ver> 占位符仅一处' 1 @($rels | Where-Object { $_ -match '<ver>' }).Count
+
+    $src = Join-Path $work 'inbox-src'
+    $dst = Join-Path $work 'inbox-dst'
+    New-Item -ItemType Directory -Force -Path $src | Out-Null
+    foreach ($rel0 in @('a.dll', 'B\c.dll')) {
+        $q = Join-Path $src $rel0
+        $d = Split-Path -Parent $q
+        if ($d -and -not (Test-Path $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        [IO.File]::WriteAllText($q, 'x')
+    }
+
+    # 目标不存在 + 不给 -CreateMissing → 一律 skipped（沿用「只替换已有文件」的安全默认）
+    $r1 = Set-InboxSymlinks -SrcRoot $src -DstRoot $dst -RelList @('a.dll', 'B\c.dll') -WhatIf
+    Assert-Eq 'inbox' '默认不建缺失文件（linked=0）' 0 $r1.linked
+    Assert-Eq 'inbox' '默认不建缺失文件（skipped=2）' 2 $r1.skipped
+
+    # 目标不存在 + -CreateMissing + -WhatIf → 计数正确且不落盘（2026-12-01 修复点）
+    $r2 = Set-InboxSymlinks -SrcRoot $src -DstRoot $dst -RelList @('a.dll', 'B\c.dll') -CreateMissing -WhatIf
+    Assert-Eq 'inbox' '-CreateMissing WhatIf 计数=2' 2 $r2.linked
+    Assert-True 'inbox' '-WhatIf 不创建目标目录' (-not (Test-Path -LiteralPath $dst))
+
+    # -WhatIf 也必须尊重「源不存在」→ skipped
+    $r3 = Set-InboxSymlinks -SrcRoot $src -DstRoot $dst -RelList @('nope.dll') -CreateMissing -WhatIf
+    Assert-Eq 'inbox' '源缺失仍然 skipped' 0 $r3.linked
+
+    # 管理员判定不抛异常，且返回布尔
+    $adm = Test-PanelAdmin
+    Assert-True 'inbox' 'Test-PanelAdmin 返回布尔' ($adm -is [bool])
+    # 写注册表在 -WhatIf 下直接返回 true 且不改注册表
+    Assert-True 'inbox' 'Set-RuntimeRegistration -WhatIf 返回 true' ((Set-RuntimeRegistration -Version '0.0.0.0' -WhatIf) -eq $true)
+
+    # 模式判定：空目录 = unknown，裸文件 = independent
+    $fakeEdge = Join-Path $work 'mode-edge'
+    New-Item -ItemType Directory -Force -Path (Join-Path $fakeEdge '9.9.9.9') | Out-Null
+    Assert-Eq 'inbox' '空版本目录判为 unknown' 'unknown' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
+    [IO.File]::WriteAllText((Join-Path $fakeEdge '9.9.9.9\msedge.dll'), 'x')
+    Assert-Eq 'inbox' '裸文件判为 independent' 'independent' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
+
+    # 存储模式配置：非法值回落 linked
+    Save-StorageCfg @{ mode = 'bogus'; inboxVersion = '' }
+    Assert-Eq 'inbox' '非法模式回落 linked' 'linked' (Get-StorageCfg).mode
+    Save-StorageCfg @{ mode = 'inbox'; inboxVersion = '1.2.3.4' }
+    $cfgBack = Get-StorageCfg
+    Assert-Eq 'inbox' '配置往返：mode' 'inbox' $cfgBack.mode
+    Assert-Eq 'inbox' '配置往返：inboxVersion' '1.2.3.4' $cfgBack.inboxVersion
 }
 
 # ---------------- 收尾 ----------------
