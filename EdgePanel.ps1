@@ -2105,15 +2105,19 @@ function Show-UpdateOptionsDialog {
     $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
     $modes = @(
         @{ Key = 'independent'; Text = '独立'; Disabled = $false
-           Sub = "便携 Edge 与系统 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
+           Sub = "便携 Edge 与系统 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
         @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
-           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB" }
+           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB" }
                    else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
         @{ Key = 'inbox';       Text = '三合一（省空间）'; Disabled = (-not $InboxUsable)
-           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" }
+           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" }
                    else { $(if ($InboxWhy) { $InboxWhy } else { '当前不可用' }) }) }
     )
-    $rbW = $inner - (S 24)
+    # RadioButton 圆圈≈S13 + 间隙≈S4 + 左偏移 S2 ⇒ 选项文字起点约 $pad + S19
+    # 副标题必须对齐到这条线，不能再用一个拍脑袋的 S24（会右偏 5px）
+    $subX = $pad + (S 19)
+    $subW = $inner - (S 19)
+    $rbW  = $inner - (S 2)
     foreach ($m in $modes) {
         $rb = New-Object System.Windows.Forms.RadioButton
         $rb.Text = $m.Text
@@ -2136,15 +2140,15 @@ function Show-UpdateOptionsDialog {
             'linked'      { $rbLinked = $rb }
             'inbox'       { $rbInbox = $rb }
         }
-        $hSub = Get-TextHeight $m.Sub $fontSmall $rbW
+        $hSub = Get-TextHeight $m.Sub $fontSmall $subW
         $lbSub = New-Object System.Windows.Forms.Label
         $lbSub.AutoSize = $false
         $lbSub.Text = $m.Sub
         $lbSub.Font = $fontSmall
         $lbSub.ForeColor = $clrMuted   # 副标题统一灰字；不可用项由 RadioButton 自身置灰区分
         $lbSub.BackColor = [System.Drawing.Color]::Transparent
-        $lbSub.Location = New-Object System.Drawing.Point(($pad + (S 24)), ($y + (S 24)))
-        $lbSub.Size = New-Object System.Drawing.Size($rbW, $hSub)
+        $lbSub.Location = New-Object System.Drawing.Point($subX, ($y + (S 24)))
+        $lbSub.Size = New-Object System.Drawing.Size($subW, $hSub)
         $dlg.Controls.Add($lbSub)
         $y += (S 24) + $hSub + (S 10)
     }
