@@ -404,6 +404,25 @@ function Test-ScenarioEmptyDeployMode {
     Assert-True $sc '空包根 + -WithUpdate → 三合一可用' ($r.Log -match 'CanInbox=True') ''
     Assert-True $sc '空包根模式标为 none（不是 unknown）' ($r.Log -match 'Mode=none') ''
 }
+function Test-ScenarioFreshCrossVolume {
+    # 首次部署 + 跨卷（包根在 D:、系统在 C:）：不该弹"选存储模式"，而应直接按「独立」并弹二次确认。
+    # 判据取自 -RunOnce ModeState 打出的"部署计划"行（不建 UI、不联网）。
+    $sc = 'fresh-crossvol'
+    if (-not (Test-Path -LiteralPath 'D:\')) {
+        Assert-True $sc '跳过：本机没有 D 盘' $true ''
+        return
+    }
+    $base = 'D:\DevTools\scratch\ep-crossvol-pkg'
+    if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $base | Out-Null
+    $rt = Join-Path $workRoot 'crossvol\rt'
+    $r = Invoke-Panel 'ModeState' $base $rt
+    Assert-True $sc 'ModeState 退出码=0' ($r.Code -eq 0) ('实际 ' + $r.Code)
+    Assert-True $sc '首次部署 + 跨卷 → 二合一不可用' ($r.Log -match 'CanLinked=False') ''
+    Assert-True $sc '首次部署 + 跨卷 → 不弹模式选择（Picker=False）' ($r.Log -match 'Picker=False') ''
+    Assert-True $sc '首次部署 + 跨卷 → 直接走独立' ($r.Log -match '部署计划：.*Mode=independent') ''
+    Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+}
 function Test-ScenarioRefresh {
     $sc = 'refresh'
     $pkg = New-Fixture (Join-Path $workRoot 'refresh\pkg')
@@ -438,6 +457,7 @@ $scenarios = [ordered]@{
     'backup'  = { Test-ScenarioBackup }
     'refresh' = { Test-ScenarioRefresh }
     'emptydep' = { Test-ScenarioEmptyDeployMode }
+    'crossvol' = { Test-ScenarioFreshCrossVolume }
     'paths'   = { Test-ScenarioSpecialPaths }
     'encrypted' = { Test-ScenarioEncrypted }
 }

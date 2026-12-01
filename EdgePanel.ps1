@@ -8,7 +8,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.5'
+$script:panelVersion = '1.4.6'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -1033,6 +1033,10 @@ $script:lnkStorage.Add_MouseLeave({ $script:lnkStorage.ForeColor = $clrMuted })
 $script:lnkStorage.Add_Click({
     param($s, $e)
     if ($e -is [System.Windows.Forms.MouseEventArgs] -and $e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+    # 忙碌期（下载/瘦身/备份/切模式）点这里会并发进入切换流程：Label 不在 Set-Busy 的按钮数组里，必须自己挡
+    if ($script:isBusy) { Write-Log '当前有任务执行中，请稍后再切换存储模式' 'warn'; return }
+    # 还没有便携包时这一行没有可切换的对象：只提示一句，别弹出一个空弹窗
+    if ($script:noPackage) { Write-Log '还没有便携包：点「更新并瘦身」部署一套之后，才能切换存储模式' 'warn'; return }
     # v1.4.4 这里只写了 Show-StorageModeDialog，**把返回的 @{Ok;Mode} 丢了** —— 点「切换」窗口关掉、什么都没发生。
     # 弹窗只负责选，执行必须显式交给 Invoke-SwitchStorageMode。
     $r = Show-StorageModeDialog
@@ -2152,6 +2156,42 @@ function New-ModeOptionDialog {
         $y += (S 24) + $hSub + (S 10)
     }
     return [pscustomobject]@{ Dialog = $dlg; Modes = $rbs; NextY = $y; W = $w; Pad = $pad; Inner = $inner }
+}
+
+function Resolve-UpdateModePlan {
+    <#
+      .SYNOPSIS
+        决定「更新并瘦身」这一次该弹什么、默认走哪一档。
+      .DESCRIPTION
+        用户预期（2026-12-01 实测反馈）：目录已切到 D 盘、跨卷二合一根本不可用时，不该再用「选存储模式」
+        来烦人，直接按唯一可行的档位部署、改弹一个「是否在此目录部署」的二次确认即可。
+        规则：
+          · **首次部署**（还没装 Edge）且只有一档有意义 → `Picker=$false`（走部署确认）
+          · 首次部署但同卷（独立/二合一都能选）→ `Picker=$true`（这是真选择，二合一能省约 500 MB）
+          · 已安装 → `Picker=$true`（涉及版本线，必须让用户选）
+        首次部署**不提供三合一**：它必然跟随系统自带组件版本（本机就是 154，比便携版还旧），
+        对全新部署不是合理默认；想用三合一，把包建起来后从「存储模式 · 切换」进即可。
+      .OUTPUTS
+        @{ Picker; Mode; Available; Why }
+    #>
+    param(
+        [Parameter(Mandatory)]$State,
+        [switch]$Fresh,
+        [string]$LastMode = 'linked'
+    )
+    $available = @('independent')
+    if ($State.CanLinked) { $available += 'linked' }
+    if (-not $Fresh -and $State.CanInbox) { $available += 'inbox' }
+    $def = if ($LastMode -in @('independent', 'linked', 'inbox') -and ($available -contains $LastMode)) { $LastMode } else { 'independent' }
+    $picker = $true
+    $why = ''
+    if ($Fresh -and -not $State.CanLinked) {
+        # 首次部署 + 跨卷：只有「独立」一条路，别弹选择框
+        $picker = $false
+        $def = 'independent'
+        $why = $(if ($State.LinkedWhy) { $State.LinkedWhy } else { '首次部署且与系统盘不同卷' })
+    }
+    return [pscustomobject]@{ Picker = $picker; Mode = $def; Available = $available; Why = $why }
 }
 
 function Show-UpdateOptionsDialog {
@@ -3282,7 +3322,12 @@ function Switch-PackageRoot([string]$newRoot, [switch]$CheckRunning) {
         $volNew = [System.IO.Path]::GetPathRoot($norm)
         $volSys = [System.IO.Path]::GetPathRoot($env:SystemRoot)
         if ($volNew -and $volSys -and ($volNew -ne $volSys)) {
-            Write-Log ('注意：该目录在 ' + $volNew + '，与系统盘 ' + $volSys + ' 不同卷：更新时「二合一」不可用（硬链接跨卷无效），可用「独立」或「三合一」') 'warn'
+            $whyVol = if ($script:noPackage) {
+                '注意：该目录在 ' + $volNew + '，与系统盘 ' + $volSys + ' 不同卷：首次部署将按「独立」模式进行（二合一是硬链接，跨卷无效）'
+            } else {
+                '注意：该目录在 ' + $volNew + '，与系统盘 ' + $volSys + ' 不同卷：更新时「二合一」不可用（硬链接跨卷无效），可用「独立」或「三合一」'
+            }
+            Write-Log $whyVol 'warn'
         }
     } catch { }
     Write-Log ('已切换目标目录：' + $norm) 'ok'
@@ -3959,13 +4004,18 @@ function Update-StorageLink {
     try {
         if (-not $script:noPackage -and $pkgRoot) { $mode = Get-StorageModeQuick -EdgeDir (Join-Path $pkgRoot 'Edge') }
     } catch { $mode = 'unknown' }
-    $text = if ($script:noPackage) { '存储模式：未安装 · 切换' } else { ('存储模式：' + (Get-StorageModeLabel $mode) + ' · 切换') }
+    $text = if ($script:noPackage) { '存储模式：未安装（部署后可切换）' } else { ('存储模式：' + (Get-StorageModeLabel $mode) + ' · 切换') }
     if ($script:lnkStorage.Text -ne $text) { $script:lnkStorage.Text = $text }
-    $tip = switch ($mode) {
-        'inbox'       { '三合一：与系统自带组件共用文件，版本锁定为系统组件版本' }
-        'linked'      { '二合一：与系统 WebView2 硬链接共享文件（省约 400 MB）' }
-        'independent' { '独立：便携包自带完整运行时，不与系统共享' }
-        default       { '当前模式无法识别（可能是上次切换中断），点开可重新选择' }
+    # 没有便携包时不能落到 default 那句"模式无法识别"——那是切换中断的提示，会误导
+    $tip = if ($script:noPackage) {
+        '部署一套便携 Edge 后，可在这里切换存储模式'
+    } else {
+        switch ($mode) {
+            'inbox'       { '三合一：与系统自带组件共用文件，版本锁定为系统组件版本' }
+            'linked'      { '二合一：与系统 WebView2 硬链接共享文件（省约 400 MB）' }
+            'independent' { '独立：便携包自带完整运行时，不与系统共享' }
+            default       { '当前模式无法识别（可能是上次切换中断），点开可重新选择' }
+        }
     }
     try { $script:tip.SetToolTip($script:lnkStorage, ($tip + '；点这里切换')) } catch { }
 }
@@ -4086,7 +4136,7 @@ function Get-StorageModeState {
     # v1.4.5 起不再因为"没以管理员身份运行"而置灰：执行时会按需弹一次 UAC（与「应用推荐策略」同一口径）
     if (-not $st.IsAdmin) { $st.UacNote = '（执行时将弹一次 UAC）' }
     if (-not $st.SameVolume) {
-        $st.CanLinked = $false; $st.LinkedWhy = ('需与系统盘同卷（当前在 ' + $st.PkgVol + '，系统盘 ' + $st.SysVol + '）')
+        $st.CanLinked = $false; $st.LinkedWhy = ('需与系统盘同卷（当前在 ' + $st.PkgVol + '，系统盘 ' + $st.SysVol + '）—— 跨卷请选「独立」或「三合一」（符号链接可以跨卷）')
     } else { $st.CanLinked = $true }
 
     $vL = $null; $vI = $null
@@ -4142,7 +4192,7 @@ function Show-StorageModeDialog {
            Sub = $(if ($st.CanLinked) { '与系统 WebView2 硬链接共享 · 目标 ' + $st.LocalVer + ' · 原地建链，无需下载' + $st.UacNote }
                    else { $(if ($st.LinkedWhy) { $st.LinkedWhy } else { '当前不可用' }) }) },
         @{ Key = 'inbox'; Text = '三合一（省空间）'; Disabled = (-not $st.CanInbox)
-           Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' + $st.UacNote }
+           Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' + $(if (-not $st.SameVolume) { ' · 跨卷符号链接，尚未实测' } else { '' }) + $st.UacNote }
                    else { $(if ($st.InboxWhy) { $st.InboxWhy } else { '当前不可用' }) }) }
     )
     $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Modes $modes -DefaultMode $defMode
@@ -4611,6 +4661,8 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
     if (-not $script:latestInfo -and -not $ForceInbox) { Write-Log '请先点「检查更新」' 'warn'; return }
     $target = if ($ForceInbox) { $null } else { $script:latestInfo }
     $local = Get-LocalVersion
+    # 首次部署判定：后面「弹什么」与「收尾日志口径」都用它，所以提到这里定义（RunOnce 会跳过弹窗块）
+    $isFresh = $script:noPackage -or (-not ($local -match '^\d+\.\d+\.\d+\.\d+$'))
     if ($target -and $target.version -eq $local) { Write-Log '已经是最新版本，无需更新' 'ok'; return }
     if ($script:noPackage -and -not $dry) {
         $safe = Test-SafeDeployDir $pkgRoot
@@ -4627,8 +4679,7 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
     $storageMode = 'linked'
     if (-not $RunOnce) {
         $bkKeepTxt = try { [string](Normalize-Keep (Get-BackupCfg).keep) } catch { '3' }
-        $noteBk = ('更新前会自动备份用户数据（按保留份数 ' + $bkKeepTxt + ' 份清理更早的备份包）。')
-
+        $noteBk = if ($isFresh) { '' } else { ('更新前会自动备份用户数据（按保留份数 ' + $bkKeepTxt + ' 份清理更早的备份包）。') }
         # 三档可用性统一由 Get-StorageModeState 判定（v1.4.5 清理）：这里不再另写一份，
         # 否则改规则时很容易只改一边 —— B4「更新弹窗仍按 isAdmin 置灰」就是这么漏的。
         # -WithUpdate：本弹窗会下载到目标版本，所以「便携版更低 / 空包根」都算可选用。
@@ -4643,18 +4694,42 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         $pkg0 = $null
         $lastStorage = Get-StorageCfg
         $stableShown = if ($target) { $target.version } else { $inboxVer }
-        $defaultMode = if ($ForceInbox) { 'inbox' } else { $lastStorage.mode }
         if ($ForceInbox -and $inboxVer -and $inboxUsable) {
             $pkg0 = Resolve-EdgePackageByVersion -Version $inboxVer
             if ($pkg0.ok) { $target = [pscustomobject]@{ version = $inboxVer; download_url = $pkg0.url } }
             else { Write-Log ('重新对齐所需的上游包取不到（' + $pkg0.reason + '）') 'err'; return }
         }
-        $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
-                 -InboxUsable $inboxUsable -InboxWhy $inboxWhy -DefaultMode $defaultMode `
-        -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy -UacNote $uacNote
-        if (-not $opt.Ok) { Write-Log '已取消更新'; return }
-        $storageMode = $opt.Mode
-        $withSlim = [bool]$opt.WithSlim
+        # 首次部署 vs 已安装，决定"弹选择框"还是"弹二次确认"（规则集中在 Resolve-UpdateModePlan）
+        $plan = Resolve-UpdateModePlan -State $stS -Fresh:$isFresh -LastMode $lastStorage.mode
+        if (-not $plan.Picker) {
+            # 首次部署 + 只有一档可选（跨卷 → 只能独立）：不弹模式选择，改弹「是否在此目录部署」的二次确认。
+            # 用户原话（2026-12-01）："目录我都切到 D 盘了，此时只能进行默认，完全不应该弹这个弹窗，
+            # 而是应该弹那个二次确认的才对"。
+            $storageMode = $plan.Mode
+            $verTxt = if ($target -and $target.version) { [string]$target.version } else { '最新正式版' }
+            $pkgVolTxt = try { [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($pkgRoot)) } catch { '' }
+            $sysVolTxt = try { [System.IO.Path]::GetPathRoot($env:SystemRoot) } catch { '' }
+            $msgDeploy = '目标目录：' + $pkgRoot + "`r`n" +
+                         '目标版本：' + $verTxt + "`r`n" +
+                         '存储模式：独立（便携包自带完整运行时，约 1.08 GB）' + "`r`n`r`n" +
+                          '说明：当前在 ' + $pkgVolTxt + '，与系统盘 ' + $sysVolTxt + ' 不同卷，无法使用「二合一」；' +
+                          '本次按「独立」部署。部署完成后可在「存储模式」里查看当前可用档位（二合一需与系统盘同卷）。' + "`r`n`r`n" +
+                         '现在开始下载并部署吗？'
+            if (-not (Show-DialogAsk '在此目录部署便携 Edge？' $msgDeploy '开始部署' '取消')) {
+                Write-Log '已取消部署'
+                return
+            }
+            Write-Log ('部署确认：' + $pkgRoot + ' / ' + $verTxt + ' / 独立')
+        } else {
+            $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
+                     -InboxUsable ($inboxUsable -and -not $isFresh) `
+                     -InboxWhy $(if ($isFresh) { '首次部署建议先用「二合一」或「独立」；日后系统组件版本追平后，可在「存储模式」里切三合一' } else { $inboxWhy }) `
+                     -DefaultMode $plan.Mode `
+                     -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy -UacNote $uacNote
+            if (-not $opt.Ok) { Write-Log '已取消更新'; return }
+            $storageMode = $opt.Mode
+            $withSlim = [bool]$opt.WithSlim
+        }
 
         if ($storageMode -eq 'inbox') {
             # ── 待办 #10：本地已经是 inbox 版本时，别再去下载同版本重装一遍 ──
@@ -5007,7 +5082,11 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                     Write-Log ('存储模式联动异常（不影响已更新的便携 Edge）：' + $_.Exception.Message) 'warn'
                 }
             } else {
-                Write-Log '独立模式：不做联动（若原来已是链接/三合一，可用「存储模式」入口切回独立以复原真实副本）' 'warn'
+                if ($isFresh) {
+                    Write-Log '独立模式：便携包自带完整运行时，不与系统 WebView2 联动（部署完成后可在「存储模式」里切换）' 'ok'
+                } else {
+                    Write-Log '独立模式：不做联动（若原来已是链接/三合一，可用「存储模式」入口切回独立以复原真实副本）' 'warn'
+                }
                 $storageOk = $true
             }
             if ($storageOk) {
@@ -5543,19 +5622,27 @@ $form.Add_Shown({
             # 若面板未放在便携 Edge 目录内：自动扫描本机便携 Edge 并弹出统一选择窗（默认选中上次/首个已发现目录）
             if ($script:noPackage -and -not $env:EP_TEST_PKGROOT -and -not $RunOnce) {
                 $lastSaved = Get-ValidLastSavedPkgRoot   # 包被搬走后记录已失效 → 静默清掉，不进提示 #1
-                # 记住的目录仍然有效 → 静默接管（右键左上角路径可切换），避免每次双击都弹选择窗
+                $safeHere = Test-SafeDeployDir $exeDir
+                # 面板自己就在一个「可全新部署」的干净目录里（空目录 / 只有面板 EXE）→ 尊重「就地部署」的意图：
+                # 用户把 EXE 拷进新文件夹，期望点「更新并瘦身」就装在这里，不该被上次的包根静默劫走
+                # （2026-12-01 实测：EXE 放 D:\App\新建文件夹，面板启动后自动跳到 C:\App\Edge_Portable）。
+                $deployHere = $safeHere.Ok -and ($exeDir.TrimEnd('\') -ine ([string]$lastSaved).TrimEnd('\'))
                 if ($lastSaved -and (Test-PortableEdgeDir $lastSaved)) {
-                    Write-Log ('沿用上次的便携 Edge 目录：' + $lastSaved)
-                    Switch-PackageRoot $lastSaved -CheckRunning
-                    return
-                }
-                $found = @(Find-PortableEdgeDirs $lastSaved)
-                if ($found.Count -gt 0) {
-                    $safeHere = Test-SafeDeployDir $exeDir
-                    $pick = Show-PkgPickerDialog $found $exeDir $lastSaved $safeHere.Ok
-                    if ($pick -and $pick.Kind -eq 'existing' -and $pick.Path) {
-                        Switch-PackageRoot $pick.Path -CheckRunning
+                    if ($deployHere) {
+                        Write-Log ('检测到上次管理的便携包：' + $lastSaved + '；当前目录是干净的，按「就地部署」处理 —— 要回到那个包请点左上角「切换目录」')
+                    } else {
+                        Write-Log ('沿用上次的便携 Edge 目录：' + $lastSaved)
+                        Switch-PackageRoot $lastSaved -CheckRunning
                         return
+                    }
+                } elseif (-not $deployHere) {
+                    $found = @(Find-PortableEdgeDirs $lastSaved)
+                    if ($found.Count -gt 0) {
+                        $pick = Show-PkgPickerDialog $found $exeDir $lastSaved $safeHere.Ok
+                        if ($pick -and $pick.Kind -eq 'existing' -and $pick.Path) {
+                            Switch-PackageRoot $pick.Path -CheckRunning
+                            return
+                        }
                     }
                 }
             }
@@ -5709,12 +5796,15 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             }
         }
         'ModeState' {
-            # 自测/排障用：把三档可用性判定结果打一行（不建 UI、不下载）。
-            # 空包根场景靠它验证 -WithUpdate 是否真的生效（回归场景 empty-deploy 用）。
+            # 自测/排障用：把三档可用性判定 + 「更新并瘦身」的弹窗决策打出来（不建 UI、不下载）。
+            # 空包根场景靠它验证 -WithUpdate 是否真的生效（回归场景 empty-deploy / fresh-crossvol 用）。
             $stMS = Get-StorageModeState -WithUpdate
+            $freshMS = $script:noPackage
+            $planMS = Resolve-UpdateModePlan -State $stMS -Fresh:$freshMS -LastMode 'linked'
             Write-Log ('模式状态：noPackage=' + [bool]$script:noPackage + ' Mode=' + $stMS.Mode +
                         ' CanLinked=' + [bool]$stMS.CanLinked + ' CanInbox=' + [bool]$stMS.CanInbox +
                         ' 同卷=' + [bool]$stMS.SameVolume + ' UacNote=' + [bool]$stMS.UacNote) 'ok'
+            Write-Log ('部署计划：Fresh=' + [bool]$freshMS + ' Picker=' + [bool]$planMS.Picker + ' Mode=' + $planMS.Mode) 'ok'
         }
         'StorageMode' {
             # 调试用入口（生产路径走 StorageRaise 快速通道）。**失败必须让退出码非 0**：

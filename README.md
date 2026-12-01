@@ -2,7 +2,7 @@
 
 **让便携版 Microsoft Edge 与系统 WebView2 共用同一份运行时**——把本机"便携包 ~552 MB + 系统运行时 ~521 MB"的两份重复文件收拢成一份，随时在「独立 / 二合一 / 三合一」三档存储间零下载切换。
 在此之前，面板提供完整的便携 Edge 运维底座（一键部署、签名校验、瘦身、缓存清理、加密备份恢复、隔离策略与回滚式更新）：**正是因为便携包的版本、文件完整性与回滚都可控，才能安全地与系统 WebView2 共享运行时。**
-单文件 EXE（约 687 KB），双击即用，零外部依赖（仅用系统自带 .NET Framework 4.0 + Windows PowerShell 5.1）。
+单文件 EXE（约 689 KB），双击即用，零外部依赖（仅用系统自带 .NET Framework 4.0 + Windows PowerShell 5.1）。
 
 > 个人开源维护工具，与 Microsoft 及上游便携打包项目无隶属关系。启用二合一 / 三合一会改写系统 WebView2 的版本指向，瘦身会删除非核心组件，策略会修改浏览器行为，请了解边界后按需使用、风险自负。
 
@@ -17,7 +17,7 @@
   `Triple` (both sides symlinked into the OS component store, `WinSxS`).
 - **On-demand UAC**: the panel runs unelevated; a single prompt appears only for the step that writes `Program Files` and the machine-wide WebView2 `pv` value.
 - **Maintenance base**: one-click deploy, update with Microsoft signature check and rollback, debloat, cache cleanup, AES-256 encrypted backup/restore, isolated policy set (`HKCU\SOFTWARE\Policies\Microsoft\Edge_Portable`), self-update.
-- **Requirements**: Windows 10/11 x64 with .NET Framework 4.0 + Windows PowerShell 5.1 (both built in). One EXE, ~687 KB, no external dependencies.
+- **Requirements**: Windows 10/11 x64 with .NET Framework 4.0 + Windows PowerShell 5.1 (both built in). One EXE, ~689 KB, no external dependencies.
 - **Limitations**: the user interface is **Chinese only** (no i18n). `Dual` requires the portable package to be on the same volume as the system drive. `Dual` and `Triple` both rewrite the machine-wide WebView2 version pointer, so other WebView2 apps follow that version. `Triple` additionally requires the OS-provided component to be **at least** the portable build's version, and has not yet been verified on a real machine.
 - **License**: MIT — see `LICENSE` and `THIRD-PARTY-NOTICES.md`.
 
@@ -57,12 +57,12 @@
 - **缓存清理**：精准清理可再生缓存（GPU/着色器、WebView2 图形缓存、崩溃转储、诊断日志等），书签、密码、历史、登录态、Cookies、扩展本体明确排除绝不触碰；清理后给出剩余构成 Top 5 与扩展/站点占用 Top 5。
 - **加密备份与恢复**：内置 7za 打包 `Data\`，支持 `7z`（AES-256 + 文件名加密，默认）与 `zip`（ZipCrypto、文件名明文、资源管理器可双击解压），可勾选附带面板本体或 `Edge\` 本体；一键恢复内置 5 道护栏（只读校验、动态空间预检、关 Edge 前置、同盘临时目录原子切换、失败自动回滚）。
 - **隔离策略管理**：内置 **130 条主策略 + 2 条子键项**，写入独立隔离键 `HKCU\SOFTWARE\Policies\Microsoft\Edge_Portable`，不污染系统标准 Edge；附带中文策略 GUI 与策略漂移体检。
-- **绿色运行与面板自更新**：单文件 EXE 约 **687 KB**，运行时解包至 `%TEMP%\EdgePanel-<pid>-<hex>\`、退出即删，`%LOCALAPPDATA%\EdgePanel\` 仅存偏好、密码指针与 30 天自清日志；启动 6 秒后通过 `releases/latest` 302 跳转零配额探测新版，校验 SHA256 后由助手进程退出替换并支持 `.old` 回滚。
+- **绿色运行与面板自更新**：单文件 EXE 约 **689 KB**，运行时解包至 `%TEMP%\EdgePanel-<pid>-<hex>\`、退出即删，`%LOCALAPPDATA%\EdgePanel\` 仅存偏好、密码指针与 30 天自清日志；启动 6 秒后通过 `releases/latest` 302 跳转零配额探测新版，校验 SHA256 后由助手进程退出替换并支持 `.old` 回滚。
 
 ## 边界与风险（使用前请阅读）
 
 1. **会改写系统 WebView2 的版本指向**：启用「二合一」或「三合一」会改写 `HKLM\...\EdgeUpdate\Clients\{F3017226}` 的 `pv` 指向目标运行时目录。这是共享同一份运行时的设计意图——**本机其它依赖系统 WebView2 的应用（如 Office、Teams 等）也会随之切换至该版本**；同时面板内置护栏，**禁止便携版向低版本降级**。
-2. **三合一的版本前提与验证状态**：三合一要求**系统自带 WebView2 组件版本 ≥ 便携版**。该模式已在代码中完整实现，但需待系统组件版本追平便携版后方可启用，**目前尚未在真机环境实测最终磁盘占用**。
+2. **三合一的版本前提与验证状态**：三合一要求**系统自带 WebView2 组件版本 ≥ 便携版**。该模式已在代码中完整实现，但需待系统组件版本追平便携版后方可启用，**目前尚未在真机环境实测最终磁盘占用**。跨卷时使用符号链接（NTFS 原生支持），同样尚未在真机实测。
 3. **按需提权（UAC）**：写入 `Program Files` 与系统注册表需要管理员权限，执行二合一 / 三合一时会弹一次 UAC，并非"全程免提权"。
 4. **二合一要求与系统盘同卷**：NTFS 硬链接不能跨卷。若便携包在 D 盘而系统在 C 盘，「二合一」会自动置灰并提示原因（跨卷只能选「独立」或满足条件时的「三合一」）。
 5. **切换时若有应用正在使用 WebView2**（包括本面板自身的上级宿主、Office、Teams 等），个别运行时文件会被占用而无法替换。面板会保留原文件、在日志里列出「未替换 N 个」并照常完成切换（内容同源、功能等价，只是那几个文件没参与共享）；关闭相关应用后再切一次即可补齐。若被占用的是核心文件 `msedge.dll`，则直接判失败并提示先关闭这些应用。

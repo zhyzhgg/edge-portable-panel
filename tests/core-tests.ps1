@@ -771,6 +771,28 @@ if (Want 'wire') {
     Assert-True 'wire' '忙碌提示不再谎称"界面仍可用"' (-not ($epSrc -match '界面仍可用'))
     # ---- v1.4.5 评审第三轮：两处修 + 一条语义底线 ----
     Assert-True 'wire' 'msedge.dll 被占用时直接判失败（模式判定会失真）' ($ibSrc -match '核心文件 msedge\.dll 被占用')
+    # ---- 2026-12-01 用户实测：EXE 放进新目录不该被"上次包根"劫走 ----
+    Assert-True 'wire' '启动时优先「就地部署」（$deployHere）' ($epSrc -match '\$deployHere = \$safeHere\.Ok')
+    Assert-True 'wire' '被上次包根挡住时给出「切换目录」提示' ($epSrc -match '按「就地部署」处理')
+    Assert-True 'wire' '跨卷置灰原因补上"三合一仍可用"' ($epSrc -match '符号链接可以跨卷')
+    Assert-True 'wire' '无便携包时存储模式行标明"部署后可切换"' ($epSrc -match '部署后可切换')
+    Assert-True 'wire' '无包时 tooltip 不再误用"模式无法识别"' `
+        (($epSrc -match '\$tip = if \(\$script:noPackage\)') -and ($epSrc -match '部署一套便携 Edge 后，可在这里切换存储模式'))
+    Assert-True 'wire' '跨卷部署确认框文案自洽（不复用带后缀的 LinkedWhy）' `
+        (($epSrc -match '不同卷，无法使用「二合一」') -and (-not ($epSrc -match "'说明：' \+ \`$\(if \(\`$plan\.Why\)")))
+    Assert-True 'wire' '确认框不再替未实测的跨卷三合一打包票' `
+        (-not ($epSrc -match '日后系统自带 WebView2 版本追平便携版后，可在「存储模式」里切到三合一'))
+    Assert-True 'wire' '三合一跨卷时标注"尚未实测"' ($epSrc -match '跨卷符号链接，尚未实测')
+    Assert-True 'wire' '同卷首次部署的置灰文案不再自相矛盾' `
+        (($epSrc -match '首次部署建议先用「二合一」或「独立」') -and (-not ($epSrc -match '首次部署建议先用「独立」；')))
+    # ---- v1.4.6 收尾轮：并发守卫 + 首次部署的三处口径 ----
+    Assert-True 'wire' '存储模式 Label 点击有 isBusy 守卫（它不在 Set-Busy 的按钮数组里）' `
+        ($epSrc -match '当前有任务执行中，请稍后再切换存储模式')
+    Assert-True 'wire' '首次部署不提"更新前会自动备份用户数据"' `
+        ($epSrc -match '\$noteBk = if \(\$isFresh\) \{ '''' \}')
+    Assert-True 'wire' '空包根跨卷提示改口径（首次部署按独立）' ($epSrc -match '首次部署将按「独立」模式进行')
+    Assert-True 'wire' '全新部署选独立不再打"复原真实副本"的警告' `
+        (($epSrc -match '便携包自带完整运行时，不与系统 WebView2 联动') -and ($epSrc -match 'if \(\$isFresh\) \{'))
     Assert-True 'wire' '空包根 + -WithUpdate 不再被早退短路' `
         ($epSrc -match 'if \(\(-not \$WithUpdate -and \$script:noPackage\) -or -not \$pkgRoot\) \{ return \$st \}')
 }
