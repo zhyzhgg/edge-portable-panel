@@ -2105,7 +2105,7 @@ function Show-UpdateOptionsDialog {
     $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
     $modes = @(
         @{ Key = 'independent'; Text = '独立'; Disabled = $false
-           Sub = "便携 Edge 与系统 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
+           Sub = "Edge 与 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
         @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
            Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB" }
                    else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
@@ -2167,7 +2167,7 @@ function Show-UpdateOptionsDialog {
 
     $chkLbl = New-Object System.Windows.Forms.Label
     $chkLbl.AutoSize = $false
-    $chkLbl.Size = New-Object System.Drawing.Size(([int][math]::Max((S 96), ((Measure-TextWidthDpi '完成后执行瘦身' $fontBase) + (S 10)))), (S 26))
+    $chkLbl.Size = New-Object System.Drawing.Size(([int](((Measure-TextWidthDpi '完成后执行瘦身' $fontBase) + (S 6)))), (S 26))
     $chkLbl.TextAlign = 'MiddleLeft'
     $chkLbl.ForeColor = $clrText
     $chkLbl.Text = '完成后执行瘦身'
