@@ -8,7 +8,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.6'
+$script:panelVersion = '1.4.7'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -2169,7 +2169,7 @@ function Resolve-UpdateModePlan {
           · **首次部署**（还没装 Edge）且只有一档有意义 → `Picker=$false`（走部署确认）
           · 首次部署但同卷（独立/二合一都能选）→ `Picker=$true`（这是真选择，二合一能省约 500 MB）
           · 已安装 → `Picker=$true`（涉及版本线，必须让用户选）
-        首次部署**不提供三合一**：它必然跟随系统自带组件版本（本机就是 154，比便携版还旧），
+        三合一在**同卷**首次部署时仍然提供（否则装完最新版就再也回不到三合一，只能等 LCU 追平）；
         对全新部署不是合理默认；想用三合一，把包建起来后从「存储模式 · 切换」进即可。
       .OUTPUTS
         @{ Picker; Mode; Available; Why }
@@ -2181,7 +2181,9 @@ function Resolve-UpdateModePlan {
     )
     $available = @('independent')
     if ($State.CanLinked) { $available += 'linked' }
-    if (-not $Fresh -and $State.CanInbox) { $available += 'inbox' }
+    # 跨卷首次部署不弹选择框（下面 Picker=False），所以那条路上不需要把三合一算进来；同卷首次部署必须保留三合一可选，
+    # 否则装完最新版（比 inbox 新）就再也回不到三合一，只能干等 LCU 追平（2026-12-01 评审指出的取舍）。
+    if ($State.CanInbox -and ($State.SameVolume -or -not $Fresh)) { $available += 'inbox' }
     $def = if ($LastMode -in @('independent', 'linked', 'inbox') -and ($available -contains $LastMode)) { $LastMode } else { 'independent' }
     $picker = $true
     $why = ''
@@ -4017,7 +4019,8 @@ function Update-StorageLink {
             default       { '当前模式无法识别（可能是上次切换中断），点开可重新选择' }
         }
     }
-    try { $script:tip.SetToolTip($script:lnkStorage, ($tip + '；点这里切换')) } catch { }
+    # 无包时尾巴不能再拼「点这里切换」——前后会矛盾（2026-12-01 评审抓到）
+    try { $script:tip.SetToolTip($script:lnkStorage, ($tip + $(if ($script:noPackage) { '' } else { '；点这里切换' }))) } catch { }
 }
 
 function Update-StorageStatus {
@@ -4722,8 +4725,8 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
             Write-Log ('部署确认：' + $pkgRoot + ' / ' + $verTxt + ' / 独立')
         } else {
             $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
-                     -InboxUsable ($inboxUsable -and -not $isFresh) `
-                     -InboxWhy $(if ($isFresh) { '首次部署建议先用「二合一」或「独立」；日后系统组件版本追平后，可在「存储模式」里切三合一' } else { $inboxWhy }) `
+                     -InboxUsable ($inboxUsable -and (($stS.SameVolume) -or (-not $isFresh))) `
+                     -InboxWhy $inboxWhy `
                      -DefaultMode $plan.Mode `
                      -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy -UacNote $uacNote
             if (-not $opt.Ok) { Write-Log '已取消更新'; return }
@@ -4944,7 +4947,11 @@ try {
     $fpU = Get-DataFingerprint (Join-Path $pkgRoot 'Data')
     $lastU = Get-LastBackupStamp
     $needBackup = $true
-    if ($fpU -and $lastU -and $lastU.fp -eq $fpU) {
+    if (-not (Test-Path -LiteralPath (Join-Path $pkgRoot 'Data'))) {
+        # 全新目录还没有 Data\：没有用户数据可备份，别走"更新前备份失败"的红框（2026-12-01 评审抓到的真 Bug）
+        Write-Log '更新前备份：还没有 Data\（首次部署，无用户数据可备份），跳过'
+        $needBackup = $false
+    } elseif ($fpU -and $lastU -and $lastU.fp -eq $fpU) {
         Write-Log '更新前备份：数据与上次备份一致，跳过（指纹相同）'
         $needBackup = $false
     } elseif ($lastU -and $lastU.time) {
@@ -5804,7 +5811,7 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             Write-Log ('模式状态：noPackage=' + [bool]$script:noPackage + ' Mode=' + $stMS.Mode +
                         ' CanLinked=' + [bool]$stMS.CanLinked + ' CanInbox=' + [bool]$stMS.CanInbox +
                         ' 同卷=' + [bool]$stMS.SameVolume + ' UacNote=' + [bool]$stMS.UacNote) 'ok'
-            Write-Log ('部署计划：Fresh=' + [bool]$freshMS + ' Picker=' + [bool]$planMS.Picker + ' Mode=' + $planMS.Mode) 'ok'
+            Write-Log ('部署计划：Fresh=' + [bool]$freshMS + ' Picker=' + [bool]$planMS.Picker + ' Mode=' + $planMS.Mode + ' Available=' + (@($planMS.Available) -join ',')) 'ok'
         }
         'StorageMode' {
             # 调试用入口（生产路径走 StorageRaise 快速通道）。**失败必须让退出码非 0**：

@@ -783,8 +783,15 @@ if (Want 'wire') {
     Assert-True 'wire' '确认框不再替未实测的跨卷三合一打包票' `
         (-not ($epSrc -match '日后系统自带 WebView2 版本追平便携版后，可在「存储模式」里切到三合一'))
     Assert-True 'wire' '三合一跨卷时标注"尚未实测"' ($epSrc -match '跨卷符号链接，尚未实测')
-    Assert-True 'wire' '同卷首次部署的置灰文案不再自相矛盾' `
-        (($epSrc -match '首次部署建议先用「二合一」或「独立」') -and (-not ($epSrc -match '首次部署建议先用「独立」；')))
+    # ---- v1.4.7：评审第三轮抓到的 2 处真 Bug + 1 处取舍 ----
+    Assert-True 'wire' '没有 Data\ 时不做"更新前备份"（否则红框）' `
+        ($epSrc -match '还没有 Data\\（首次部署，无用户数据可备份），跳过')
+    Assert-True 'wire' '同卷首次部署仍提供三合一（跨卷才不给）' `
+        ($epSrc -match '\$State\.CanInbox -and \(\$State\.SameVolume -or -not \$Fresh\)')
+    Assert-True 'wire' '无包时 tooltip 尾巴不再拼「点这里切换」' `
+        ($epSrc -match "if \(\`$script:noPackage\) \{ '' \} else \{ '；点这里切换' \}")
+    Assert-True 'wire' '首次部署的「建议先用独立」文案已随「同卷提供三合一」一并移除' `
+        (-not ($epSrc -match '首次部署建议先用'))
     # ---- v1.4.6 收尾轮：并发守卫 + 首次部署的三处口径 ----
     Assert-True 'wire' '存储模式 Label 点击有 isBusy 守卫（它不在 Set-Busy 的按钮数组里）' `
         ($epSrc -match '当前有任务执行中，请稍后再切换存储模式')
