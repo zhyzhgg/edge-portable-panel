@@ -10,9 +10,9 @@ using System.Text.RegularExpressions;
 [assembly: AssemblyDescription("便携 Edge 一体化运维面板")]
 [assembly: AssemblyProduct("便携 Edge 面板")]
 [assembly: AssemblyCompany("EdgePanel")]
-[assembly: AssemblyVersion("1.4.4.0")]
-[assembly: AssemblyFileVersion("1.4.4.339")]
-[assembly: AssemblyInformationalVersion("v1.4.4")]
+[assembly: AssemblyVersion("1.4.5.0")]
+[assembly: AssemblyFileVersion("1.4.5.354")]
+[assembly: AssemblyInformationalVersion("v1.4.5")]
 
 // 便携 Edge 面板 —— 单文件 EXE 宿主
 // 职责：把内嵌资源解包到「用户目录」%LOCALAPPDATA%\\EdgePanel\\<版本>\\（包根保持干净，不释放 .runtime），
@@ -21,8 +21,8 @@ using System.Text.RegularExpressions;
 internal static class Host
 {
     // 资源版本号：内容变了就改这里，触发重新解包
-    private const string ResourceVersion = "2026-11-21.339";   // 解包目录键（每次改内容 -Bump）
-    private const string ProductVersion = "v1.4.4";   // 必须与 EdgePanel.ps1 的 $script:panelVersion 一致（build.ps1 自动校验）
+    private const string ResourceVersion = "2026-11-21.354";   // 解包目录键（每次改内容 -Bump）
+    private const string ProductVersion = "v1.4.5";   // 必须与 EdgePanel.ps1 的 $script:panelVersion 一致（build.ps1 自动校验）
     private const string FallbackFolderName = "EdgePanel";
 
     // 本次运行实际使用的运行时根目录（logs/cache 都挂在它下面）
@@ -100,6 +100,21 @@ internal static class Host
         catch { return 6; }
     }
 
+    // 由本面板自己拉起的无界面子进程 —— 都不该被单实例守卫拦住：
+    //   -RunOnce StorageRaise → 按需 UAC 提权的执行体（v1.4.5 起的主路径，不建 UI，只做文件操作）
+    //   -RunOnce StorageMode  → 同上的调试入口
+    //   -RunOnce AlignNow     → 三合一原地重建（更早的入口，保留以便手工排查）
+    // 判定只看前两个参数：后续可能有 -Stamp <hex> 之类的附加参数。
+    private static bool IsHeadlessChild(string[] args)
+    {
+        if (args == null || args.Length < 2) return false;
+        if (!string.Equals(args[0], "-RunOnce", StringComparison.OrdinalIgnoreCase)) return false;
+        string action = args[1];
+        return string.Equals(action, "StorageRaise", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(action, "StorageMode", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(action, "AlignNow", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static int Main(string[] args)
     {
         // 零蓝窗提权模式：GUI 子系统本身无控制台，提权后再以 CreateNoWindow 拉起 PowerShell，彻底消除蓝窗闪现（跳过单实例 Mutex）
@@ -114,7 +129,10 @@ internal static class Host
         // ---- 单实例守卫（必须放在解包之前：避免第二个实例重复解包、重复写日志）----
         // 键按「EXE 所在目录」算：同一个便携包只允许一个面板；把 EXE 拷到另一个包根则是另一个实例。
         // 测试钩子：EP_ALLOW_MULTI=1 时跳过（自测要并发拉起时用）。
-        if (Environment.GetEnvironmentVariable("EP_ALLOW_MULTI") != "1")
+        // 自拉起的无界面子进程必须放行（v1.4.5 评审实测）：父面板正占着这个 Mutex，子进程会被判成
+        // "第二个实例" → 激活父窗口并 return 0，于是 EdgePanel.ps1 根本不执行、也不写结果文件，
+        // 表现为「按需 UAC 提权 100% 失败 / 重新对齐什么都没干」。
+        if (!IsHeadlessChild(args) && Environment.GetEnvironmentVariable("EP_ALLOW_MULTI") != "1")
         {
             string mutexKey;
             try
@@ -414,7 +432,7 @@ internal static class Host
             }
             catch (Exception ex)
             {
-                if (rel.EndsWith("7za.exe", StringComparison.OrdinalIgnoreCase) || rel.EndsWith("7zr.exe", StringComparison.OrdinalIgnoreCase))
+                if (rel.EndsWith("7za.exe", StringComparison.OrdinalIgnoreCase))
                 {
                     Append(_earlyLog, "packer extract skipped (AV lock?): " + ex.Message);
                 }

@@ -7,7 +7,7 @@
 
 | 项目 | 用途 | 许可 | 是否随本仓库分发 |
 |---|---|---|---|
-| **7-Zip** `7zr.exe`（26.04） | 备份 / 恢复 / 校验压缩包 | © Igor Pavlov，**public domain** | **否**。需自行放入 `tools\7zr.exe`（<https://www.7-zip.org/a/7zr.exe>）；编译时会被内嵌进 `EdgePanel.exe` |
+| **7-Zip Extra** `7za.exe`（26.04） | 备份 / 恢复 / 校验压缩包（7z 与 zip 都由它一个搞定） | © Igor Pavlov，**public domain** | **否**。需自行放入 `tools\7za.exe`（下载 7z*-extra.7z，取包内 x86 版：<https://www.7-zip.org/download.html> 或 <https://github.com/ip7z/7zip/releases>）；编译时会被内嵌进 `EdgePanel.exe` |
 | **.NET Framework 4.0** `csc.exe` | 编译宿主 | 随 Windows 提供 | 否 |
 
 ## 上游/协作项目

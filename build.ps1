@@ -6,7 +6,7 @@
         powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1            # 用当前 ResourceVersion 编译到本目录 Edge面板.exe
         powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump      # 先把末位版本号 +1 再编译（改了源码就用这个）
         powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Out "<便携包根>\EdgePanel.exe"
-        powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -No7zr     # 仅语法/结构验证，产物不含打包器
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -NoPacker     # 仅语法/结构验证，产物不含打包器
 
     说明：
       · EXE 按 build\Host.cs 里的 ResourceVersion 决定解包目录，改了源码却不改版本号，
@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
     [switch]$Bump,
-    [switch]$No7zr,      # 明知没有 7zr 也要编译（只做语法/结构验证，产物不能备份）
+    [switch]$NoPacker,    # 明知没有打包器也要编译（只做语法/结构验证，产物不能备份）
     [string]$Out,
     [string]$Csc = ''
 )
@@ -63,14 +63,14 @@ foreach ($name in @('run-zh.ps1', 'translate.ps1', 'zh-CN.json', 'policy-hints.j
 $sevenZa = Join-Path $src 'tools\7za.exe'
 if (Test-Path -LiteralPath $sevenZa) {
     $resources['tools\7za.exe'] = 'app/tools/7za.exe'
-} elseif ($No7zr) {
-    Write-Warning '按 -No7zr 跳过打包器：产物不能备份/恢复，仅供语法验证'
+} elseif ($NoPacker) {
+    Write-Warning '按 -NoPacker 跳过打包器（tools\7za.exe）：产物不能备份/恢复，仅供语法验证'
 } else {
     throw ("缺少打包器：$sevenZa`n" +
         "  面板靠它做备份与恢复（7z 与 zip 都靠它），缺了会变成'半残 EXE'。`n" +
         "  获取：下载 7-Zip Extra（https://www.7-zip.org/download.html 或 github.com/ip7z/7zip/releases 的 7z*-extra.7z），`n" +
         "  把包内 x86 的 7za.exe 放到 tools\ 后重试。`n" +
-        "  确实只想验证编译：加 -No7zr。")
+        "  确实只想验证编译：加 -NoPacker。")
 }
 
 # ---- 预检：文件存在 + .ps1 必须带 UTF-8 BOM + PowerShell 语法解析 ----

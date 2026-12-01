@@ -305,14 +305,12 @@ function Invoke-EdgeInboxAlign {
         包根的 msedge.exe / version.dll（Chrome++）保持真实文件，绝不动。
     #>
     param(
-        [Parameter(Mandatory)][string]$EdgeDir,
-        [string]$InboxRoot,
-        [switch]$WhatIf
+        [Parameter(Mandatory)][string]$EdgeDir
     )
     $res = [pscustomobject]@{ ok = $false; reason = ''; linked = 0; skipped = 0; failed = 0; version = '' }
-    if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; return $res }
+    if (-not (Test-PanelAdmin)) { $res.reason = '需要管理员权限'; return $res }
 
-    $info = Get-InboxInfo -InboxRoot $InboxRoot
+    $info = Get-InboxInfo
     if (-not $info.complete) { $res.reason = ('系统组件不可用：' + $info.reason); return $res }
 
     $verDir = Resolve-VersionDir $EdgeDir -AllowIncomplete
@@ -327,11 +325,9 @@ function Invoke-EdgeInboxAlign {
     # 只换版本目录里的文件；rel 列表用目录里的真实相对路径（不含包根的 msedge.exe）
     $relList = @(Get-ChildItem -LiteralPath $verDir -Recurse -File -Force -ErrorAction SilentlyContinue |
                  ForEach-Object { $_.FullName.Substring($verDir.Length + 1) })
-    $r = Set-InboxSymlinks -SrcRoot $info.componentDir -DstRoot $verDir -RelList $relList -WhatIf:$WhatIf
+    $r = Set-InboxSymlinks -SrcRoot $info.componentDir -DstRoot $verDir -RelList $relList
     $res.linked = $r.linked; $res.skipped = $r.skipped; $res.failed = $r.failed
-    if (-not $WhatIf) {
-        Write-InboxMarker -VerDir $verDir -Version $ver -ComponentDir $info.componentDir -Linked $r.linked | Out-Null
-    }
+    Write-InboxMarker -VerDir $verDir -Version $ver -ComponentDir $info.componentDir -Linked $r.linked | Out-Null
     $res.ok = ($r.failed -eq 0)
     if (-not $res.ok) { $res.reason = ('{0} 个文件替换失败' -f $r.failed) }
     return $res
@@ -379,7 +375,15 @@ function Set-RuntimeRegistration {
             try {
                 $k.SetValue('pv', $Version, [Microsoft.Win32.RegistryValueKind]::String)
                 $k.SetValue('location', $Location, [Microsoft.Win32.RegistryValueKind]::String)
-                $k.SetValue('name', 'Microsoft Edge WebView2 Runtime', [Microsoft.Win32.RegistryValueKind]::String)
+                # name 只在缺失时写：这条记录可能是别的安装器写的（本机就是 webview2-lite 的
+                # "Microsoft Edge WebView2 Runtime (Lite, unofficial)"），覆盖掉等于抹掉溯源信息。
+                $oldName = ''
+                try { $oldName = [string]$k.GetValue('name', '') } catch { $oldName = '' }
+                if (-not $oldName) {
+                    $k.SetValue('name', 'Microsoft Edge WebView2 Runtime', [Microsoft.Win32.RegistryValueKind]::String)
+                } else {
+                    Write-Log ('保留既有的 WebView2 注册名：' + $oldName) 'info' -Det
+                }
             } finally { $k.Close() }
             $s = $base.CreateSubKey($state)
             try {
@@ -394,28 +398,57 @@ function Set-RuntimeRegistration {
     }
 }
 
+function Test-SameHardLinkTarget {
+    <#
+      .SYNOPSIS
+        判断两个路径是不是**同一个 inode**（硬链接真的链到同一份数据）。
+      .DESCRIPTION
+        只看 `LinkType -eq 'HardLink'` 不够：切到「独立」后便携侧已换成新副本，
+        运行时目录里那些旧硬链接仍指向老 inode —— 此时按 LinkType 跳过，
+        等于"报成功但根本没链上"（2026-12-01 用户实测路径暴露）。
+        `fsutil hardlink list` 输出是卷内相对路径（无盘符），所以按"去掉盘符"比较；单次约 60 ms，
+        只在目标已存在为硬链接时调用（首次建链不触发）。
+    #>
+    param([Parameter(Mandatory)][string]$A, [Parameter(Mandatory)][string]$B)
+    try {
+        if (-not (Test-Path -LiteralPath $A)) { return $false }
+        # 跨卷不可能是同一个 inode（fsutil 只列同卷内路径）：先短路，避免以后被别处复用时把
+        # C:\foo 与 D:\foo 这类同名相对路径误判成同一份数据（2026-12-01 评审建议）。
+        if ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($A)) -ine
+            [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($B))) { return $false }
+        $out = @(& fsutil.exe hardlink list $A 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $out.Count -eq 0) { return $false }
+        $want = ([System.IO.Path]::GetFullPath($B)) -replace '^[A-Za-z]:', ''
+        foreach ($line in $out) {
+            $have = ([string]$line).Trim() -replace '^[A-Za-z]:', ''
+            if ($have -and ($have -ieq $want)) { return $true }
+        }
+        return $false
+    } catch { return $false }
+}
+
 function Invoke-RuntimeHardLinkSync {
     <#
       .SYNOPSIS
         二合一：把运行时版本目录的 29 个文件硬链接到便携 Edge 的同版本目录。
       .DESCRIPTION
-        目标在 Program Files ⇒ **需要管理员**（写入受保护目录）。缺源时从 -FallbackDir（更新时解压出的上游目录）
-        补成真实副本 —— 必须在瘦身之前调用，否则 msedgewebview2.exe / Locales\zh-TW.pak 已被删。
+        目标在 Program Files ⇒ **需要管理员**（写入受保护目录）。
+        关键文件（msedgewebview2.exe / msedge.dll / msedge_elf.dll / icudtl.dat / resources.pak）缺源时
+        **直接失败且不写 pv** —— 否则系统 WebView2 会指向缺文件的版本目录，DSH / Office / Teams 起不来。
       .OUTPUTS
-        ok / reason / linked / skipped / failed / alreadyLinked / missingSource / fallbackCopied / needsAdmin
+        ok / reason / linked / skipped / failed / alreadyLinked / missingSource / locked / lockedItems / needsAdmin
     #>
     param(
         [Parameter(Mandatory)][string]$EdgeDir,
         [Parameter(Mandatory)][string]$Version,
         [string]$AppDir,
         [string[]]$ProfileRel,
-        [string]$FallbackDir,
-        [switch]$SkipRegistry,
         [switch]$WhatIf
     )
     $res = [pscustomobject]@{
         ok = $false; reason = ''; linked = 0; skipped = 0; failed = 0
-        alreadyLinked = 0; missingSource = 0; fallbackCopied = 0; needsAdmin = $false; verDir = ''
+        alreadyLinked = 0; missingSource = 0; locked = 0; lockedItems = @(); needsAdmin = $false; verDir = ''
+        criticalMissing = @()
     }
     if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
     $srcDir = Join-Path $EdgeDir $Version
@@ -433,29 +466,35 @@ function Invoke-RuntimeHardLinkSync {
         }
     } catch { }
 
+    $criticalLeaf = @('msedgewebview2.exe', 'msedge.dll', 'msedge_elf.dll', 'icudtl.dat', 'resources.pak')
+    $critical = New-Object System.Collections.ArrayList
+    $locked = New-Object System.Collections.ArrayList
     foreach ($rel0 in $ProfileRel) {
         $rel = $rel0.Replace('<ver>', $Version).Replace('{ver}', $Version)
         $src = Join-Path $srcDir $rel
         $dst = Join-Path $dstDir $rel
         if (-not (Test-Path -LiteralPath $src)) {
-            $fb = if ($FallbackDir) { Join-Path $FallbackDir $rel } else { '' }
-            if ($fb -and (Test-Path -LiteralPath $fb)) {
-                if ($WhatIf) { $res.fallbackCopied++; continue }
-                try {
-                    $d2 = Split-Path -Parent $dst
-                    if ($d2 -and -not (Test-Path -LiteralPath $d2)) { New-Item -ItemType Directory -Force -Path $d2 | Out-Null }
-                    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }
-                    Copy-Item -LiteralPath $fb -Destination $dst -Force -ErrorAction Stop
-                    $res.fallbackCopied++
-                } catch { $res.failed++; $res.missingSource++; Write-Log ('补副本失败：' + $rel) 'warn' }
-                continue
+            # 源缺失：目标已有同名**实体文件** → 视为已就绪（重复应用 / 之前建过），不算缺源。
+            # 关键文件缺源时**绝不能写 pv**：注册表一旦指向缺文件的版本目录，系统 WebView2 就起不来
+            # （DSH / Office / Teams 全挂）。2026-12-01 评审：瘦身后切二合一必须在这里挡住。
+            $alreadyReal = $false
+            if (Test-Path -LiteralPath $dst) {
+                $di = Get-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
+                if ($di -and -not $di.LinkType) { $alreadyReal = $true }
             }
-            $res.skipped++; $res.missingSource++; continue
+            if ($alreadyReal) { $res.skipped++; $res.alreadyLinked++; continue }
+            $res.skipped++; $res.missingSource++
+            if ($criticalLeaf -contains (Split-Path $rel -Leaf)) { [void]$critical.Add($rel) }
+            continue
         }
         if (Test-Path -LiteralPath $dst) {
             $i = Get-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
-            # 只跳过**已经是硬链接**的；符号链接（三合一留下的）必须换成硬链接
-            if ($i -and $i.LinkType -eq 'HardLink') { $res.skipped++; $res.alreadyLinked++; continue }
+            # 只跳过**已经链到同一个源 inode** 的：符号链接（三合一留下的）要换成硬链接；
+            # 「独立 → 二合一」时便携侧已换成新副本、运行时目录还是老 inode 的链接，也必须重建，
+            # 否则会"报成功但没链上"（2026-12-01 由用户的 UAC 实测路径暴露）。
+            if ($i -and $i.LinkType -eq 'HardLink' -and (Test-SameHardLinkTarget -A $dst -B $src)) {
+                $res.skipped++; $res.alreadyLinked++; continue
+            }
         }
         if ($WhatIf) { $res.linked++; continue }
         try {
@@ -465,12 +504,45 @@ function Invoke-RuntimeHardLinkSync {
             New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null
             $res.linked++
         } catch {
-            $res.failed++
-            Write-Log ('硬链接失败：' + $rel + ' → ' + $_.Exception.Message) 'warn'
+            if (Test-Path -LiteralPath $dst) {
+                # 替换失败但原文件仍在 → 保留原文件：它与便携侧同源、内容一致，功能上完全等价，
+                # 只是这一个文件没参与共享。**不臆测原因**（文件被映射 / ACL / 杀软都可能），
+                # 只把系统给的原始错误照抄进日志 —— 2026-12-01 我先把原因写死成"被 DSH 占用"，
+                # 被用户当场证伪（那次 DSH 宿主是失败后 24 秒才启动的）。
+                $res.skipped++; $res.locked++
+                [void]$locked.Add($rel)
+                Write-Log ('文件无法替换，保留原文件（不影响使用）：' + $rel + ' → ' + $_.Exception.Message) 'warn'
+            } else {
+                $res.failed++
+                Write-Log ('硬链接失败：' + $rel + ' → ' + $_.Exception.Message) 'warn'
+            }
         }
     }
+    $res.criticalMissing = @($critical)
+    $res.lockedItems = @($locked)
+    # 语义底线（2026-12-01 评审）：msedge.dll 占约 75% 体积，而 Get-EdgeStorageMode 正是看它判当前模式 ——
+    # 它没链上就会出现"刚报『存储模式已切到：二合一』，3 秒后状态刷新又变回『独立』"的自相矛盾。
+    # 另外"一个都没链上"也直接判失败（否则等于什么都没做却报成功）。
+    $dllLocked = @($locked | Where-Object { (Split-Path $_ -Leaf) -eq 'msedge.dll' })
+    if (@($dllLocked).Count -gt 0 -or ($res.linked -eq 0 -and $res.alreadyLinked -eq 0 -and $res.locked -gt 0)) {
+        $res.ok = $false
+        $res.reason = $(if (@($dllLocked).Count -gt 0) {
+            '核心文件 msedge.dll 被占用、无法共享：请先关闭正在使用 WebView2 的应用（含本面板上级宿主），再切「二合一」'
+        } else {
+            '目标全部被占用、一个文件都没能共享：请先关闭正在使用 WebView2 的应用，再切「二合一」'
+        })
+        Write-Log $res.reason 'err'
+        return $res
+    }
+    if (@($critical).Count -gt 0) {
+        # 关键文件缺源 → 直接失败，且**不写 pv**：系统 WebView2 保持指向原版本
+        $res.reason = ('便携包缺少运行时关键文件（' + (@($critical) -join '、') +
+                       '），已放弃：请先点「更新并瘦身」补全后再切二合一（系统 WebView2 注册未改动）')
+        Write-Log $res.reason 'err'
+        return $res
+    }
     $regOk = $true
-    if (-not $WhatIf -and -not $SkipRegistry -and $res.failed -eq 0) {
+    if (-not $WhatIf -and $res.failed -eq 0) {
         # 不能 [void] 掉：注册表写失败时系统仍认旧版本，前端报成功会骗人
         $regOk = [bool](Set-RuntimeRegistration -Version $Version -Location $AppDir)
     }
@@ -487,8 +559,6 @@ function Invoke-RuntimeInboxAlign {
         [Parameter(Mandatory)][string]$Version,
         [string]$AppDir,
         [string[]]$ProfileRel,
-        [string]$InboxRoot,
-        [switch]$SkipRegistry,
         [switch]$WhatIf
     )
     $res = [pscustomobject]@{ ok = $false; reason = ''; linked = 0; skipped = 0; failed = 0; needsAdmin = $false; verDir = '' }
@@ -498,7 +568,7 @@ function Invoke-RuntimeInboxAlign {
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; $res.needsAdmin = $true; return $res }
     if (-not $ProfileRel -or @($ProfileRel).Count -eq 0) { $res.reason = '缺少运行时文件清单'; return $res }
 
-    $info = Get-InboxInfo -InboxRoot $InboxRoot
+    $info = Get-InboxInfo
     if (-not $info.complete) { $res.reason = ('系统组件不可用：' + $info.reason); return $res }
     if ($info.version -ne $Version) {
         $res.reason = ('运行时版本 {0} 与系统组件 {1} 不一致' -f $Version, $info.version); return $res
@@ -507,10 +577,10 @@ function Invoke-RuntimeInboxAlign {
     # 运行时目录通常还不存在 → -CreateMissing 直接建链（不再写 0 字节占位，-WhatIf 计数也准）
     $r = Set-InboxSymlinks -SrcRoot $info.componentDir -DstRoot $dstDir -RelList $ProfileRel -Version $Version -CreateMissing -WhatIf:$WhatIf
     $res.linked = $r.linked; $res.skipped = $r.skipped; $res.failed = $r.failed
-    $regOk = $true   # 未走注册表分支（-WhatIf / -SkipRegistry / 有文件失败）时保持'无需注册'语义
+    $regOk = $true   # 未走注册表分支（-WhatIf / 有文件失败）时保持'无需注册'语义
     if (-not $WhatIf) {
         Write-InboxMarker -VerDir $dstDir -Version $Version -ComponentDir $info.componentDir -Linked $r.linked | Out-Null
-        if (-not $SkipRegistry -and $r.failed -eq 0) {
+        if ($r.failed -eq 0) {
             $regOk = [bool](Set-RuntimeRegistration -Version $Version -Location $AppDir)
         }
     }
@@ -633,6 +703,41 @@ function Resolve-EdgePackageByVersion {
     return $res
 }
 
+function Get-RuntimeRegisteredVersion {
+    <# 读系统 WebView2 在 Clients\{F3017226} 里登记的版本（32 位视图）。
+       删除旧运行时目录之前必须拿它复核：注册表被策略/杀软静默拦下时「写成功」是假象，
+       这时删掉旧目录会让系统 WebView2 直接没有可用运行时。
+       EP_RUNTIME_PV 仅供单元测试注入（否则读真注册表）；用 $null -ne 判定，空串也是合法注入值。 #>
+    if ($null -ne $env:EP_RUNTIME_PV) { return [string]$env:EP_RUNTIME_PV }
+    $client = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                  [Microsoft.Win32.RegistryHive]::LocalMachine,
+                  [Microsoft.Win32.RegistryView]::Registry32)
+        try {
+            $k = $base.OpenSubKey($client)
+            if (-not $k) { return '' }
+            try { return [string]$k.GetValue('pv', '') } finally { $k.Close() }
+        } finally { $base.Close() }
+    } catch {
+        Write-Log ('读取 WebView2 注册版本失败：' + $_.Exception.Message) 'warn'
+        return ''
+    }
+}
+
+function Test-StorageModeNeedsAdmin {
+    <# 这个模式切换要不要写系统 WebView2 目录（=要不要提权）。
+       独立模式通常只动便携侧，但系统侧若还留着三合一的符号链接目录，切独立也要写 Program Files。 #>
+    param([Parameter(Mandatory)][string]$Mode, [string]$Version, [string]$AppDir)
+    if ($Mode -eq 'linked' -or $Mode -eq 'inbox') { return $true }
+    if ($Mode -eq 'independent') {
+        if (-not $Version) { return $false }
+        if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
+        return (Test-Path -LiteralPath (Join-Path (Join-Path $AppDir $Version) '.inbox-link.json'))
+    }
+    return $false
+}
+
 function Get-RuntimeVersionDirs {
     <# 列出系统 WebView2 运行时目录下的各版本子目录：体积、文件数、是否本面板建的三合一链接目录 #>
     param([string]$AppDir)
@@ -699,6 +804,21 @@ function Remove-OldRuntimeVersions {
     $res = [pscustomobject]@{ ok = $false; removed = 0; freedMB = 0.0; failed = @(); reason = '' }
     if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限（系统 WebView2 目录在 Program Files 下）'; return $res }
+    # 删之前**读回**注册表：pv 必须已经指向要保留的版本。写注册表被静默拦下时，
+    # 「建链成功、删旧版」会直接把机器变成没有 WebView2（2026-12-01 评审要求加这道闸）。
+    $pv = ([string](Get-RuntimeRegisteredVersion)).Trim()
+    if (-not $pv) {
+        # 调用方是"刚写完 pv 才走到这里"的：刚写完却读回空，只能是写入没生效，
+        # 不能当成"本机没装过 Evergreen"放行（评审 2026-12-01 指出）。
+        $res.reason = '注册表里读不到 WebView2 版本（刚写完 pv 却是空值 → 写入没生效？），已拒绝删除旧版本目录'
+        Write-Log $res.reason 'err'
+        return $res
+    }
+    if ($pv -ne $KeepVersion) {
+        $res.reason = ('注册表 pv 仍指向 ' + $pv + '（不是要保留的 ' + $KeepVersion + '），已拒绝删除旧版本目录')
+        Write-Log $res.reason 'err'
+        return $res
+    }
     $targets = @(Get-RuntimeVersionDirs -AppDir $AppDir | Where-Object { $_.Name -ne $KeepVersion })
     if ($targets.Count -eq 0) { $res.ok = $true; $res.reason = '没有其它版本目录，无需清理'; return $res }
     $fails = New-Object System.Collections.ArrayList
@@ -727,23 +847,33 @@ function Set-EdgeUpdateBlocked {
         「防重装」：禁用 EdgeUpdate 的计划任务与更新服务，阻止系统后台把完整版 WebView2 又装回来。
       .DESCRIPTION
         只做两件可逆的事：schtasks 禁用/启用 MicrosoftEdgeUpdateTask*、服务 edgeupdate/edgeupdatem
-        改 Disabled/Manual。**不删服务、不删任务、不写 IFEO、不动任何 ACL** —— 用户随时能 -Restore 撤销。
+        改 Disabled/Manual。**不删服务、不删任务、不写 IFEO、不动任何 ACL**——只改启动类型，需要微软官方自动更新时可手动把服务改回「手动/自动」并启用同名计划任务（面板不提供自动恢复，避免把它又悄悄放回来）。
         需要管理员；-WhatIf 只列出会处理谁。 #>
-    param([switch]$Restore, [switch]$WhatIf)
+    param([switch]$WhatIf)
     $res = [pscustomobject]@{ ok = $false; tasks = @(); services = @(); reason = '' }
-    if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; return $res }
+    if (-not (Test-PanelAdmin)) { $res.reason = '需要管理员权限'; return $res }
     $doneT = New-Object System.Collections.ArrayList
-    foreach ($t in @('MicrosoftEdgeUpdateTaskMachineCore', 'MicrosoftEdgeUpdateTaskMachineUA')) {
-        $exists = $false
-        try { $exists = [bool](Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) } catch { $exists = $false }
-        if (-not $exists) { continue }
+    # Windows 上 EdgeUpdate 的任务名常带随机后缀（如 MicrosoftEdgeUpdateTaskMachineCore{GUID}），
+    # 写死两个精确名字很容易一个都匹配不到 —— 用通配枚举，且前缀足够独特，不会误伤别的系统任务。
+    $taskTargets = @()
+    try {
+        $taskTargets = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+                         Where-Object { $_.TaskName -like 'MicrosoftEdgeUpdateTask*' } |
+                         ForEach-Object { [string]$_.TaskName })
+    } catch {
+        Write-Log ('枚举 EdgeUpdate 计划任务失败，按已知名字回退：' + $_.Exception.Message) 'warn'
+    }
+    if (@($taskTargets).Count -eq 0) {
+        $taskTargets = @('MicrosoftEdgeUpdateTaskMachineCore', 'MicrosoftEdgeUpdateTaskMachineUA')
+    }
+    foreach ($t in $taskTargets) {
         if ($WhatIf) { [void]$doneT.Add($t); continue }
         try {
-            $flag = $(if ($Restore) { '/ENABLE' } else { '/DISABLE' })
+            $flag = '/DISABLE'
             $o = & schtasks.exe /Change /TN $t $flag 2>&1
             if ($LASTEXITCODE -eq 0) {
                 [void]$doneT.Add($t)
-                Write-Log ($(if ($Restore) { '已恢复' } else { '已禁用' }) + ' EdgeUpdate 计划任务：' + $t) 'ok'
+                Write-Log ('已禁用 EdgeUpdate 计划任务：' + $t) 'ok'
             } else {
                 Write-Log ('计划任务 ' + $t + ' 处理失败（返回 ' + $LASTEXITCODE + '）：' + (($o | Out-String).Trim())) 'warn'
             }
@@ -757,14 +887,9 @@ function Set-EdgeUpdateBlocked {
         if (-not $svc) { continue }
         if ($WhatIf) { [void]$doneS.Add($name); continue }
         try {
-            if ($Restore) {
-                Set-Service -Name $name -StartupType Manual -ErrorAction Stop
-                Write-Log ('已恢复服务 ' + $name + ' 为手动启动') 'ok'
-            } else {
-                if ($svc.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
-                Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
-                Write-Log ('已停止并禁用更新服务：' + $name) 'ok'
-            }
+            if ($svc.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
+            Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
+            Write-Log ('已停止并禁用更新服务：' + $name) 'ok'
             [void]$doneS.Add($name)
         } catch {
             Write-Log ('服务 ' + $name + ' 处理失败：' + $_.Exception.Message) 'warn'
@@ -782,52 +907,88 @@ function Invoke-StorageDetach {
       .SYNOPSIS
         断链复原：把符号链接 / 硬链接换回真实副本，用于切回「独立」模式。
       .DESCRIPTION
-        逐文件：把当前路径的内容复制成 `<name>.wv2mat` → 删掉链接本身 → 改名为原名。
-        Copy-Item 会跟随链接取真实内容，所以符号链接（三合一）与硬链接（二合一）共用一套流程；
-        复制源永远是文件自己 —— 不依赖 WinSxS 组件目录还在不在（LCU 清掉之后照样能复原）。
+        逐文件：把当前路径的内容复制成 `<name>.wv2mat` → 原名改名 `<name>.wv2bak` 留底 →
+        临时副本就位 → 成功后删留底，失败则把留底改回原名（任何时刻磁盘上都不缺这个文件）。
+        Copy-Item 会跟随链接取真实内容，所以符号链接（三合一）与硬链接（二合一）共用一套流程。
+        **能复原的前提**：硬链接的数据还在（系统侧目录被删也不影响），符号链接的目标还在 ——
+        若 WinSxS 组件已被 LCU 清掉，那条符号链接就是死链，复制必然失败：这里明确报「死链无法复原」，
+        不会假装成功、也不会留下半个文件。
       .OUTPUTS
-        ok / reason / materialized / failed / failedItems / dir
+        ok / reason / materialized / failed / failedItems / deadLinks / dir
     #>
     param(
         [Parameter(Mandatory)][string]$Dir,
-        [switch]$DropMarker,
-        [switch]$WhatIf
+        [switch]$DropMarker
     )
-    $res = [pscustomobject]@{ ok = $false; reason = ''; materialized = 0; failed = 0; failedItems = @(); dir = $Dir }
+    $res = [pscustomobject]@{ ok = $false; reason = ''; materialized = 0; failed = 0; failedItems = @(); deadLinks = @(); dir = $Dir }
     if (-not (Test-Path -LiteralPath $Dir)) { $res.reason = '目录不存在'; return $res }
     $fails = New-Object System.Collections.ArrayList
+    $dead = New-Object System.Collections.ArrayList
     $links = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -ErrorAction SilentlyContinue |
                Where-Object { $_.LinkType -eq 'SymbolicLink' -or $_.LinkType -eq 'HardLink' })
     foreach ($f in $links) {
-        if ($WhatIf) { $res.materialized++; continue }
+        # 死链先判掉：符号链接目标被 LCU 清掉时 Copy-Item 只会抛"找不到文件"，说清原因更有用
+        if ($f.LinkType -eq 'SymbolicLink') {
+            $t0 = @($f.Target) | Select-Object -First 1
+            if (-not $t0 -or -not (Test-Path -LiteralPath $t0)) {
+                $res.failed++
+                [void]$fails.Add($f.Name + ' → 符号链接目标已被清理（死链）')
+                [void]$dead.Add($f.Name)
+                Write-Log ('断链失败：' + $f.Name + ' 指向的组件已被清理（死链），无法复原；需要重新部署该版本') 'err'
+                continue
+            }
+        }
         $tmp = $f.FullName + '.wv2mat'
+        $bak = $f.FullName + '.wv2bak'
+        $bakMade = $false
         try {
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop }
             Copy-Item -LiteralPath $f.FullName -Destination $tmp -Force -ErrorAction Stop
-            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop      # 只断链，不动数据
+            if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction Stop }
+            Rename-Item -LiteralPath $f.FullName -NewName (Split-Path -Leaf $bak) -ErrorAction Stop   # 留底，不直接删
+            $bakMade = $true
             Move-Item -LiteralPath $tmp -Destination $f.FullName -Force -ErrorAction Stop
             $res.materialized++
+            if ($bakMade) {
+                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                $bakMade = $false
+            }
         } catch {
             $res.failed++
             [void]$fails.Add($f.Name + ' → ' + $_.Exception.Message)
-            # 失败点可能在"已断链、还没改名就位"：临时副本里是完整内容，尽力放回去
-            if (Test-Path -LiteralPath $tmp) {
-                try { Move-Item -LiteralPath $tmp -Destination $f.FullName -Force -ErrorAction Stop }
-                catch { Write-Log ('临时副本保留在 ' + $tmp + '：' + $_.Exception.Message) 'err' }
+            $restored = $false
+            if ($bakMade -and (Test-Path -LiteralPath $bak)) {
+                try {
+                    if (Test-Path -LiteralPath $f.FullName) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
+                    Move-Item -LiteralPath $bak -Destination $f.FullName -Force -ErrorAction Stop
+                    $restored = $true
+                } catch { Write-Log ('回滚失败，原链接暂存在 ' + $bak + '：' + $_.Exception.Message) 'err' }
             }
-            Write-Log ('断链失败（该文件仍是链接）：' + $f.Name + ' → ' + $_.Exception.Message) 'warn'
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            if ($bakMade -and -not $restored) {
+                Write-Log ('断链失败，原链接暂存在 ' + (Split-Path -Leaf $bak) + '：' + $_.Exception.Message) 'warn'
+            } else {
+                Write-Log ('断链失败（该文件仍是链接）：' + $f.Name + ' → ' + $_.Exception.Message) 'warn'
+            }
         }
         Invoke-UiPump
     }
-    if (-not $WhatIf -and $DropMarker) {
+    if ($DropMarker) {
         try {
             $mk = Join-Path $Dir '.inbox-link.json'
             if (Test-Path -LiteralPath $mk) { Remove-Item -LiteralPath $mk -Force -ErrorAction Stop }
         } catch { Write-Log ('删除三合一标记失败：' + $_.Exception.Message) 'warn' }
     }
     $res.failedItems = @($fails)
+    $res.deadLinks = @($dead)
     $res.ok = ($res.failed -eq 0)
-    if (-not $res.ok) { $res.reason = ('{0} 个文件未能复原' -f $res.failed) }
+    if (-not $res.ok) {
+        $res.reason = $(if (@($dead).Count -gt 0) {
+            ('{0} 个文件是死链（组件已被清理），复原需要重新部署该版本' -f @($dead).Count)
+        } else {
+            ('{0} 个文件未能复原' -f $res.failed)
+        })
+    }
     return $res
 }
 
@@ -848,7 +1009,7 @@ function Get-StorageCfg {
 function Save-StorageCfg([hashtable]$cfg) {
     try {
         $m = if ($cfg.mode -in @('independent', 'linked', 'inbox')) { [string]$cfg.mode } else { 'linked' }
-        [ordered]@{ mode = $m; inboxVersion = [string]$cfg.inboxVersion; updated = (Get-Date).ToString('s') } |
+        [ordered]@{ mode = $m; updated = (Get-Date).ToString('s') } |
             ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Get-RuntimeCacheDir) 'storage-mode.json') -Encoding UTF8
     } catch { Write-Log ('保存存储模式失败：' + $_.Exception.Message) 'warn' }
 }

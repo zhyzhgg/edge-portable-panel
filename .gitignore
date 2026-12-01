@@ -4,7 +4,7 @@
 *.log
 
 # 7-Zip 打包器（自行放入，不随仓库分发）
-tools/7zr.exe
+tools/7za.exe
 
 # 策略 GUI 的运行时缓存（下载的上游脚本与译文）
 zh-debloater/work/

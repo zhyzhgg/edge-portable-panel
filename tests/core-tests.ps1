@@ -470,7 +470,7 @@ if (Want 'inbox') {
     # -ForceInbox 时空引用：源码必须写成 `$target -and $target.version ...`
     $epSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\EdgePanel.ps1'))
     Assert-True 'inbox' 'Invoke-UpdateNow 的版本判空保护在位' ($epSrc -match '\$target -and \$target\.version -eq \$local')
-    Assert-True 'inbox' 'Invoke-Realign 不再重定向未消费的输出' ($epSrc -match '\$psi\.RedirectStandardOutput = \$false')
+    Assert-True 'inbox' 'Invoke-Realign 走统一建链入口（按需提权）' ($epSrc -match 'Invoke-InboxAlignNoDownload \$integ\.deployedVersion')
 
     # Invoke-RuntimeInboxAlign -WhatIf 必须返回 ok。
     # 回归点：$regOk 若未初始化为 $true，-WhatIf 分支不写注册表 → $regOk 保持未定义/$null
@@ -492,7 +492,8 @@ if (Want 'inbox') {
     Save-StorageCfg @{ mode = 'inbox'; inboxVersion = '1.2.3.4' }
     $cfgBack = Get-StorageCfg
     Assert-Eq 'inbox' '配置往返：mode' 'inbox' $cfgBack.mode
-    Assert-Eq 'inbox' '配置往返：inboxVersion' '1.2.3.4' $cfgBack.inboxVersion
+    # 2026-12-01 清理：storage-mode.json 的 inboxVersion 只写不读，已停止落盘（读回空即为旧文件兼容路径）
+    Assert-Eq 'inbox' 'inboxVersion 死字段不再落盘' '' $cfgBack.inboxVersion
 }
 
 # =====================================================================
@@ -549,6 +550,8 @@ if (Want 'storage') {
     $dirs = @(Get-RuntimeVersionDirs -AppDir $appDir)
     Assert-Eq 'storage' '只认 x.x.x.x 版本目录' 3 @($dirs).Count
     Assert-Eq 'storage' '版本目录按版本升序' '111.0.0.1' $dirs[0].Name
+    # v1.4.5 起删旧版前会读回注册表 pv：这里必须把 pv 注入成"要保留的版本"，否则会被闸门拒绝
+    $env:EP_RUNTIME_PV = '222.0.0.2'
     Assert-Eq 'storage' '-WhatIf 不删任何东西（removed 计数=2）' 2 (Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf).removed
     Assert-True 'storage' '-WhatIf 之后目录都还在' (@(Get-RuntimeVersionDirs -AppDir $appDir).Count -eq 3)
     # 非管理员：不给 -WhatIf 时必须明确拒绝，而不是静默空跑
@@ -568,7 +571,86 @@ if (Want 'storage') {
     $hosts = @(Get-WebView2Hosts)
     Assert-True 'storage' 'Get-WebView2Hosts 返回数组' ($hosts -is [array])
 
-    # --- 6) 无效包根记录：静默清掉，不返回失效路径 ---
+    # --- 6) 删旧版之前必须读回注册表 pv（v1.4.5 新增的闸）---
+    $oldPv = $env:EP_RUNTIME_PV
+    $env:EP_RUNTIME_PV = '888.0.0.9'
+    Assert-Eq 'storage' 'Get-RuntimeRegisteredVersion 采纳 EP_RUNTIME_PV 注入' '888.0.0.9' (Get-RuntimeRegisteredVersion)
+    $rGuard = Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf
+    Assert-True 'storage' 'pv 与保留版本不一致时拒绝删除（-WhatIf 也拦）' (($rGuard.ok -eq $false) -and ($rGuard.reason -match '注册表')) ([string]$rGuard.reason)
+    $env:EP_RUNTIME_PV = '222.0.0.2'
+    Assert-Eq 'storage' 'pv 一致时 -WhatIf 正常计数' 2 (Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf).removed
+    # pv 读回为空 → 同样拒绝：调用方是"刚写完 pv 才走到删旧版"，刚写却空 = 写入没生效
+    # 注意：`$env:X = ''` 在 PowerShell 里等于删掉变量，白值要用单个空格注入（代码里做了 Trim）
+    $env:EP_RUNTIME_PV = ' '
+    $rEmpty = Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf
+    Assert-True 'storage' 'pv 为空时也拒绝删除旧目录' (($rEmpty.ok -eq $false) -and ($rEmpty.reason -match '读不到')) ([string]$rEmpty.reason)
+    $env:EP_RUNTIME_PV = '222.0.0.2'
+    if ($oldPv) { $env:EP_RUNTIME_PV = $oldPv } else { Remove-Item Env:\EP_RUNTIME_PV -ErrorAction SilentlyContinue }
+
+    # --- 7) 断链复原不留 .wv2bak / .wv2mat，且 deadLinks 为空 ---
+    Assert-True 'storage' '复原后没有 .wv2bak 残留' (-not (Test-Path -LiteralPath (Join-Path $detDir 'a.dll.wv2bak')))
+    Assert-True 'storage' '复原后没有 .wv2mat 残留' (-not (Test-Path -LiteralPath (Join-Path $detDir 'a.dll.wv2mat')))
+    Assert-Eq 'storage' '成功路径没有死链' 0 @($dr.deadLinks).Count
+
+    # --- 8) 哪些模式要提权（v1.4.5 按需 UAC 的判定依据）---
+    Assert-True 'storage' '二合一需要提权' (Test-StorageModeNeedsAdmin -Mode 'linked' -Version '1.0.0.0')
+    Assert-True 'storage' '三合一需要提权' (Test-StorageModeNeedsAdmin -Mode 'inbox' -Version '1.0.0.0')
+    $oldApp = $env:EP_RUNTIME_APPDIR
+    $env:EP_RUNTIME_APPDIR = Join-Path $work 'needs-admin-app'
+    New-Item -ItemType Directory -Force -Path (Join-Path $env:EP_RUNTIME_APPDIR '1.0.0.0') | Out-Null
+    Assert-True 'storage' '独立模式（系统侧无三合一 marker）不需要提权' (-not (Test-StorageModeNeedsAdmin -Mode 'independent' -Version '1.0.0.0'))
+    [IO.File]::WriteAllText((Join-Path $env:EP_RUNTIME_APPDIR '1.0.0.0\.inbox-link.json'), '{}')
+    Assert-True 'storage' '独立模式但系统侧有三合一 marker → 需要提权' (Test-StorageModeNeedsAdmin -Mode 'independent' -Version '1.0.0.0')
+    if ($oldApp) { $env:EP_RUNTIME_APPDIR = $oldApp } else { Remove-Item Env:\EP_RUNTIME_APPDIR -ErrorAction SilentlyContinue }
+
+    # --- 10) 关键文件缺源必须拦截（瘦身后切「二合一」的高危路径）---
+    $gEdge = Join-Path $work 'guard-edge'
+    $gVer = Join-Path $gEdge '5.5.5.5'
+    New-Item -ItemType Directory -Force -Path $gVer | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gVer 'msedge.dll'), 'x')
+    $gApp = Join-Path $work 'guard-app'
+    New-Item -ItemType Directory -Force -Path $gApp | Out-Null
+    $gr = Invoke-RuntimeHardLinkSync -EdgeDir $gEdge -Version '5.5.5.5' -AppDir $gApp -ProfileRel @('msedgewebview2.exe', 'msedge.dll') -WhatIf
+    Assert-True 'storage' '关键文件缺源 → ok=false' ($gr.ok -eq $false) ([string]$gr.reason)
+    Assert-True 'storage' '缺源清单点名 msedgewebview2.exe' (@($gr.criticalMissing) -contains 'msedgewebview2.exe') (@($gr.criticalMissing) -join ',')
+    Assert-True 'storage' '拦截提示语指向「更新并瘦身」' ($gr.reason -match '更新并瘦身') ([string]$gr.reason)
+    # 目标侧已有同名**实体文件** → 视为已就绪，不再算缺源（重复应用 / 之前建过）
+    $gDst = Join-Path $gApp '5.5.5.5'
+    New-Item -ItemType Directory -Force -Path $gDst | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gDst 'msedgewebview2.exe'), 'real')
+    $gr2 = Invoke-RuntimeHardLinkSync -EdgeDir $gEdge -Version '5.5.5.5' -AppDir $gApp -ProfileRel @('msedgewebview2.exe') -WhatIf
+    Assert-True 'storage' '目标已有实体文件时不误报缺源' ($gr2.ok -eq $true) ([string]$gr2.reason)
+
+    # --- 12) 「独立 → 二合一」时必须重建链接（不能只看 LinkType）---
+    $hEdge = Join-Path $work 'relink-edge'
+    $hVer = Join-Path $hEdge '7.7.7.7'
+    New-Item -ItemType Directory -Force -Path $hVer | Out-Null
+    [IO.File]::WriteAllText((Join-Path $hVer 'resources.pak'), 'newcopy')
+    $hApp = Join-Path $work 'relink-app'
+    $hDst = Join-Path $hApp '7.7.7.7'
+    New-Item -ItemType Directory -Force -Path $hDst | Out-Null
+    # 模拟"切独立前留下的旧硬链接"：dst 是硬链接，但指向另一个 inode
+    $oldSrc = Join-Path $work 'relink-old.bin'
+    [IO.File]::WriteAllText($oldSrc, 'oldcopy')
+    $dstPak = Join-Path $hDst 'resources.pak'
+    $srcPak = Join-Path $hVer 'resources.pak'
+    New-Item -ItemType HardLink -Path $dstPak -Target $oldSrc -ErrorAction Stop | Out-Null
+    Assert-Eq 'storage' '预置：dst 确为硬链接（指向别的 inode）' 'HardLink' (Get-Item -LiteralPath $dstPak).LinkType
+    Assert-True 'storage' 'Test-SameHardLinkTarget：不同 inode 判 false' (-not (Test-SameHardLinkTarget -A $dstPak -B $srcPak))
+    $rl = Invoke-RuntimeHardLinkSync -EdgeDir $hEdge -Version '7.7.7.7' -AppDir $hApp -ProfileRel @('resources.pak') -WhatIf
+    Assert-Eq 'storage' '指向别的 inode 时不计入"已就绪"' 0 $rl.alreadyLinked
+    Assert-Eq 'storage' '指向别的 inode 时计入"需要重建"' 1 $rl.linked
+    # 同一个 inode 时要跳过（幂等）
+    $dupSrc = Join-Path $work 'relink-same.bin'
+    [IO.File]::WriteAllText($dupSrc, 'same')
+    $sameDst = Join-Path $hDst 'icudtl.dat'
+    New-Item -ItemType HardLink -Path $sameDst -Target $dupSrc -ErrorAction Stop | Out-Null
+    Assert-True 'storage' 'Test-SameHardLinkTarget：同一 inode 判 true' (Test-SameHardLinkTarget -A $sameDst -B $dupSrc)
+    # 跨卷必须直接判 false（fsutil 只列同卷路径，短路避免同名相对路径误判）
+    $dDrive = 'D:\ep-crossvol-probe.bin'
+    Assert-True 'storage' '跨卷路径不可能是同一 inode' (-not (Test-SameHardLinkTarget -A $sameDst -B $dDrive))
+
+    # --- 9) 无效包根记录：静默清掉，不返回失效路径 ---
     $goneRoot = Join-Path $work 'gone-pkg'
     New-Item -ItemType Directory -Force -Path $goneRoot | Out-Null
     Save-LastPkgRoot $goneRoot
@@ -630,6 +712,67 @@ if (Want 'wire') {
     Assert-True 'wire' '#3 资源清单按目录自动枚举' ($bldSrc -match "foreach \(\`$sub in @\('core', 'ui'\)\)")
     Assert-True 'wire' '#3 构建期校验 dot-source 完整性' ($bldSrc -match 'dot-source 完整性通过')
     Assert-True 'wire' '#1 失效包根记录有专用读取函数' ($pkSrc -match 'function Get-ValidLastSavedPkgRoot')
+
+    # ---- v1.4.5：两个实锤 Bug 的回归锁（评审 2026-12-01 指出）----
+    Assert-True 'wire' 'Bug1 修复：点「存储模式」后真的执行切换' `
+        ($epSrc -match 'if \(\$r -and \$r\.Ok -and \$r\.Mode\) \{ \[void\]\(Invoke-SwitchStorageMode \$r\.Mode\) \}')
+    Assert-True 'wire' 'Bug1 修复：不再只调弹窗就结束' (-not ($epSrc -match '(?m)^\s+Show-StorageModeDialog\s*$'))
+    Assert-True 'wire' 'Bug2 修复：StorageMode 失败要置 runOnceFail' `
+        ($epSrc -match '\$okSm = Invoke-StorageModeApply' -and $epSrc -match '\$script:runOnceFail = \$true')
+    Assert-True 'wire' 'Bug2 修复：runOnceFail 会让进程 exit 1' ($epSrc -match 'if \(\$script:runOnceFail\) \{ exit 1 \}')
+    Assert-True 'wire' '提权子进程走 StorageRaise 快速通道（不建 UI）' `
+        (($epSrc -match 'Invoke-StorageRaiseFromFile') -and ($epSrc -match 'StorageRaise'))
+    Assert-True 'wire' '提权/结果都走文件（RunAs 不继承环境变量）' `
+        (($epSrc -match 'ep-req-') -and ($epSrc -match 'ep-res-') -and ($epSrc -match 'ArgFile'))
+    Assert-True 'wire' 'UAC 取消单独识别（Win32 1223）' ($epSrc -match '1223')
+    Assert-True 'wire' '收尾清理与建链合并进同一次提权（-BeforeBuild 先问）' `
+        (($epSrc -match '-BeforeBuild') -and ($epSrc -match 'Invoke-StorageModeChild -Mode \$storageMode -Opt'))
+    Assert-True 'wire' '#10 短路也走统一的原地建链入口（含收尾与刷新）' ($epSrc -match 'Invoke-InboxAlignNoDownload')
+    Assert-True 'wire' '#6 回退弹窗主按钮是「暂不处理」' ($epSrc -match "'暂不处理' '改用二合一'")
+    Assert-True 'wire' '#5 删旧版前读回 pv' ($ibSrc -match 'Get-RuntimeRegisteredVersion')
+    Assert-True 'wire' '#5 EdgeUpdate 任务名用通配枚举' ($ibSrc -match 'MicrosoftEdgeUpdateTask\*')
+    Assert-True 'wire' '#7 断链复原也留底（.wv2bak）' ([regex]::Matches($ibSrc, '\.wv2bak').Count -ge 2) ([string][regex]::Matches($ibSrc, '\.wv2bak').Count)
+
+    # ---- v1.4.5 二轮评审（全量检查）在 Host.cs / 构建脚本里抓到的必改项 ----
+    $hostSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\build\Host.cs'))
+    $batSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\一键编译.bat'))
+    Assert-True 'wire' 'Host.cs 有 IsHeadlessChild 放行名单（StorageRaise 不被单实例挡）' `
+        (($hostSrc -match 'IsHeadlessChild') -and ($hostSrc -match 'StorageRaise'))
+    Assert-True 'wire' '单实例守卫确实调用了 IsHeadlessChild' ($hostSrc -match '!IsHeadlessChild\(args\)')
+    Assert-True 'wire' '更新弹窗不再按 isAdmin 置灰' (-not ($epSrc -match '需以管理员身份运行（需写入系统 WebView2 目录）'))
+    Assert-True 'wire' '更新弹窗把 UacNote 传进去了' ($epSrc -match '-UacNote \$uacNote')
+    Assert-True 'wire' '子进程结束不再无条件解锁（$wasBusy）' ($epSrc -match 'if \(-not \$wasBusy\) \{ Set-Busy \$false \}')
+    Assert-True 'wire' '一键编译.bat 检查 7za.exe 且不再提 7zr' (($batSrc -match '7za\.exe') -and (-not ($batSrc -match '7zr\.exe')))
+    Assert-True 'wire' 'Set-RuntimeRegistration 保留既有 name' ($ibSrc -match "GetValue\('name'")
+
+    # ---- v1.4.5 清理专场（全仓体检后的结构性收口）----
+    $tuneSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\EdgeTune.ps1'))
+    $bldSrc2 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\build.ps1'))
+    $rmeSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md'))
+    Assert-True 'wire' '瘦身保护 msedgewebview2.exe（二合一的宿主 exe）' `
+        (($tuneSrc -match "'msedgewebview2\.exe',") -and (-not ($tuneSrc -match "(?m)^\s+'msedgewebview2\.exe'\s*$")))
+    Assert-True 'wire' '硬链接缺源会拦（criticalMissing）' (($ibSrc -match 'criticalMissing') -and ($ibSrc -match '更新并瘦身'))
+    Assert-True 'wire' '两弹窗共用 New-ModeOptionDialog' `
+        (($epSrc -match 'function New-ModeOptionDialog') -and ([regex]::Matches($epSrc, 'New-ModeOptionDialog -Title').Count -eq 2))
+    Assert-True 'wire' '更新弹窗改用 Get-StorageModeState -WithUpdate' ($epSrc -match 'Get-StorageModeState -WithUpdate')
+    Assert-True 'wire' '死参数已清干净（FallbackDir / SkipRegistry / Restore）' `
+        ((-not ($ibSrc -match '\$FallbackDir')) -and (-not ($ibSrc -match '\$SkipRegistry')) -and (-not ($ibSrc -match '\$Restore\b')))
+    Assert-True 'wire' 'storage-mode.json 不再写 inboxVersion 死字段' (-not ($ibSrc -match 'inboxVersion = \[string\]\$cfg\.inboxVersion'))
+    Assert-True 'wire' '僵尸 RunOnce 分支已删' `
+        ((-not ($epSrc -match "'BackupAll' \{ Invoke-CleanAndBackup")) -and (-not ($epSrc -match "'BackupForce'")) -and (-not ($epSrc -match "'BackupFullPanel'")))
+    Assert-True 'wire' 'Host.cs 不再容忍 7zr.exe' (-not ($hostSrc -match '7zr\.exe'))
+    Assert-True 'wire' 'build.ps1 开关改名 -NoPacker' (($bldSrc2 -match '\$NoPacker') -and (-not ($bldSrc2 -match 'No7zr')))
+    Assert-True 'wire' 'README 不再教"附件热修"' ($rmeSrc -match '同号热修已废除')
+
+    # ---- v1.4.5 真机实测暴露：目标被占用不能算失败 ----
+    Assert-True 'wire' '替换失败但原文件仍在时计为 locked 而非 failed（并照抄原始错误）' `
+        (($ibSrc -match '\$res\.locked\+\+') -and ($ibSrc -match '文件无法替换，保留原文件'))
+    Assert-True 'wire' '二合一完成日志会如实报"未替换"的个数' ($epSrc -match '未替换')
+    Assert-True 'wire' '忙碌提示不再谎称"界面仍可用"' (-not ($epSrc -match '界面仍可用'))
+    # ---- v1.4.5 评审第三轮：两处修 + 一条语义底线 ----
+    Assert-True 'wire' 'msedge.dll 被占用时直接判失败（模式判定会失真）' ($ibSrc -match '核心文件 msedge\.dll 被占用')
+    Assert-True 'wire' '空包根 + -WithUpdate 不再被早退短路' `
+        ($epSrc -match 'if \(\(-not \$WithUpdate -and \$script:noPackage\) -or -not \$pkgRoot\) \{ return \$st \}')
 }
 
 # ---------------- 收尾 ----------------

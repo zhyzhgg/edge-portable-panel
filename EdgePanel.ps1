@@ -8,7 +8,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.4'
+$script:panelVersion = '1.4.5'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -83,6 +83,8 @@ $progDir = Resolve-ProgramDir $pkgRoot
 $edgeRoot = Join-Path $pkgRoot 'Edge'
 # R10：当前目录没有 Edge 程序（只拷了面板 EXE）时，状态卡显示占位符并禁用依赖包的功能
 $script:noPackage = -not (Test-Path -LiteralPath (Join-Path $edgeRoot 'msedge.exe'))
+# -RunOnce 动作失败时置位：Add_Shown 末尾用它决定进程退出码（子进程契约：失败必须非 0）
+$script:runOnceFail = $false
 
 # 策略键名跟着 chrome++.ini 的 policy_key 走（换了安装目录/改了 key 也能对上）
 if (-not $script:policyKey) {
@@ -1031,7 +1033,10 @@ $script:lnkStorage.Add_MouseLeave({ $script:lnkStorage.ForeColor = $clrMuted })
 $script:lnkStorage.Add_Click({
     param($s, $e)
     if ($e -is [System.Windows.Forms.MouseEventArgs] -and $e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
-    Show-StorageModeDialog
+    # v1.4.4 这里只写了 Show-StorageModeDialog，**把返回的 @{Ok;Mode} 丢了** —— 点「切换」窗口关掉、什么都没发生。
+    # 弹窗只负责选，执行必须显式交给 Invoke-SwitchStorageMode。
+    $r = Show-StorageModeDialog
+    if ($r -and $r.Ok -and $r.Mode) { [void](Invoke-SwitchStorageMode $r.Mode) }
 })
 $gUpdate.Controls.Add($script:lnkStorage)
 
@@ -2055,6 +2060,100 @@ function Show-DialogCentered($dlg) {
     } catch { }
 }
 
+function New-ModeOptionDialog {
+    <#
+      .SYNOPSIS
+        存储模式弹窗的共同骨架：说明行 + N 个「RadioButton + 灰字副标题」+ 可选备注行。
+      .DESCRIPTION
+        「更新并瘦身」与「切换存储模式」两个弹窗此前各写了一份逐行相同的排版代码
+        （2026-12-01 全仓体检：两处去缩进后重合 60 行），改规则时很容易只改一边。
+        这里只收拢**排版**；可用性判定仍由 Get-StorageModeState 统一给出。
+        调用方拿到 Dialog / NextY / W / Pad / Inner 之后自己追加附加控件与 footer。
+      .PARAMETER Modes
+        @{ Key; Text; Sub; Disabled } 数组，顺序即显示顺序。
+      .OUTPUTS
+        @{ Dialog; Modes = @{ key = RadioButton }; NextY; W; Pad; Inner }
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Title,
+        [string[]]$Lead = @(),
+        [string]$Note = '',
+        [Parameter(Mandatory)][object[]]$Modes,
+        [string]$DefaultMode = '',
+        [int]$Width = 560
+    )
+    $w = S $Width; $pad = S 18; $inner = $w - 2 * $pad
+    $dlg = New-DialogBase $Title $w
+    $y = $pad
+    foreach ($t in $Lead) {
+        if (-not $t) { continue }
+        $hT = Get-TextHeight $t $fontBase $inner
+        $lbT = New-Object System.Windows.Forms.Label
+        $lbT.AutoSize = $false
+        $lbT.Text = $t
+        $lbT.Font = $fontBase
+        $lbT.ForeColor = $clrText
+        $lbT.BackColor = [System.Drawing.Color]::Transparent
+        $lbT.Location = New-Object System.Drawing.Point($pad, $y)
+        $lbT.Size = New-Object System.Drawing.Size($inner, $hT)
+        $dlg.Controls.Add($lbT)
+        $y += $hT
+    }
+    if ($Note) {
+        $y += (S 6)
+        $hNote = Get-TextHeight $Note $fontSmall $inner
+        $lbNote = New-Object System.Windows.Forms.Label
+        $lbNote.AutoSize = $false
+        $lbNote.Text = $Note
+        $lbNote.Font = $fontSmall
+        $lbNote.ForeColor = $clrMuted
+        $lbNote.BackColor = [System.Drawing.Color]::Transparent
+        $lbNote.Location = New-Object System.Drawing.Point($pad, $y)
+        $lbNote.Size = New-Object System.Drawing.Size($inner, $hNote)
+        $dlg.Controls.Add($lbNote)
+        $y += $hNote
+    }
+    $y += (S 10)
+
+    # RadioButton 圆圈≈S13 + 间隙≈S4 + 左偏移 S2 ⇒ 选项文字起点约 $pad + S19
+    # 副标题必须对齐到这条线，不能再用一个拍脑袋的 S24（会右偏 5px）
+    $subX = $pad + (S 19)
+    $subW = $inner - (S 19)
+    $rbW  = $inner - (S 2)
+    $rbs = @{}
+    foreach ($m in $Modes) {
+        $rb = New-Object System.Windows.Forms.RadioButton
+        $rb.Text = $m.Text
+        $rb.AutoSize = $false
+        $rb.Size = New-Object System.Drawing.Size($rbW, (S 24))
+        $rb.CheckAlign = 'MiddleLeft'
+        $rb.TextAlign = 'MiddleLeft'
+        $rb.ForeColor = $clrText
+        $rb.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
+        if ($m.Disabled) {
+            # 不用 Enabled=$false：WinForms 对禁用控件走 ControlPaint.DrawStringDisabled，
+            # 绕过 ClearType，字会发虚。AutoCheck=$false 保持启用态渲染，只是点了不选中。
+            $rb.AutoCheck = $false
+            $rb.ForeColor = $clrMuted
+        }
+        $rb.Checked = ($m.Key -eq $DefaultMode)
+        $dlg.Controls.Add($rb)
+        $rbs[$m.Key] = $rb
+        $hSub = Get-TextHeight $m.Sub $fontSmall $subW
+        $lbSub = New-Object System.Windows.Forms.Label
+        $lbSub.AutoSize = $false
+        $lbSub.Text = $m.Sub
+        $lbSub.Font = $fontSmall
+        $lbSub.ForeColor = $clrMuted   # 副标题统一灰字；不可用项由 RadioButton 自身置灰区分
+        $lbSub.BackColor = [System.Drawing.Color]::Transparent
+        $lbSub.Location = New-Object System.Drawing.Point($subX, ($y + (S 24)))
+        $lbSub.Size = New-Object System.Drawing.Size($subW, $hSub)
+        $dlg.Controls.Add($lbSub)
+        $y += (S 24) + $hSub + (S 10)
+    }
+    return [pscustomobject]@{ Dialog = $dlg; Modes = $rbs; NextY = $y; W = $w; Pad = $pad; Inner = $inner }
+}
+
 function Show-UpdateOptionsDialog {
     <#
       .SYNOPSIS
@@ -2078,6 +2177,7 @@ function Show-UpdateOptionsDialog {
         [string]$Note = '',
         [bool]$LinkedUsable = $true,
         [string]$LinkedWhy = '',
+        [string]$UacNote = '',      # 非管理员时由调用方传「（执行时将弹一次 UAC）」，只加在可选档的副标题上
         [switch]$AlwaysShow    # 仅自测用：RunOnce 下也真正构造弹窗（供 UpdateDialogSmoke 验证排版与置灰）
     )
     $fallback = @{ Ok = $false; Mode = $(if ($DefaultMode -in @('independent','linked','inbox')) { $DefaultMode } else { 'linked' }); WithSlim = $WithSlimDefault }
@@ -2087,95 +2187,22 @@ function Show-UpdateOptionsDialog {
     if ($RunOnce -and -not $AlwaysShow) { $fallback.Ok = $true; return $fallback }
     if (-not $form -or $form.IsDisposed) { $fallback.Ok = $true; return $fallback }
 
-    $w = S 560; $pad = S 18; $inner = $w - 2 * $pad
-    $dlg = New-DialogBase '更新便携 Edge' $w
-
-    # ── 说明行（高度按实测）──
-    # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行，
-    # 视觉上像被切断（2026-12-01 目视反馈）。两排各自按实测高度排版，仍遵循 §1.3「不写死高度」。
     $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未安装' })"
     $leadL2 = '选择下面的存储模式决定本次下载/部署的目标版本与占用。'
-    $y = $pad
-    foreach ($t in @($leadL1, $leadL2)) {
-        $hT = Get-TextHeight $t $fontBase $inner
-        $lbT = New-Object System.Windows.Forms.Label
-        $lbT.AutoSize = $false
-        $lbT.Text = $t
-        $lbT.Font = $fontBase
-        $lbT.ForeColor = $clrText
-        $lbT.BackColor = [System.Drawing.Color]::Transparent
-        $lbT.Location = New-Object System.Drawing.Point($pad, $y)
-        $lbT.Size = New-Object System.Drawing.Size($inner, $hT)
-        $dlg.Controls.Add($lbT)
-        $y += $hT
-    }
-    $y += (S 6)
-    if ($Note) {
-        $hNote = Get-TextHeight $Note $fontSmall $inner
-        $lbNote = New-Object System.Windows.Forms.Label
-        $lbNote.AutoSize = $false
-        $lbNote.Text = $Note
-        $lbNote.Font = $fontSmall
-        $lbNote.ForeColor = $clrMuted
-        $lbNote.BackColor = [System.Drawing.Color]::Transparent
-        $lbNote.Location = New-Object System.Drawing.Point($pad, $y)
-        $lbNote.Size = New-Object System.Drawing.Size($inner, $hNote)
-        $dlg.Controls.Add($lbNote)
-        $y += $hNote
-    }
-    $y += (S 10)
-
-    # ── 三种模式：RadioButton(带文字) + 下方灰字副标题 ──
-    $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
+    # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行。
     $modes = @(
         @{ Key = 'independent'; Text = '独立'; Disabled = $false
-           Sub = "Edge 与 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
+           Sub = "Edge 与 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
         @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
-           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB" }
+           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB$UacNote" }
                    else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
         @{ Key = 'inbox';       Text = '三合一（省空间）'; Disabled = (-not $InboxUsable)
-           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" }
+           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" + $(if ($InboxVer -and $CurVer -and $CurVer -ne $InboxVer) { ' · 本次会先下载该版本' } else { '' }) + $UacNote }
                    else { $(if ($InboxWhy) { $InboxWhy } else { '当前不可用' }) }) }
     )
-    # RadioButton 圆圈≈S13 + 间隙≈S4 + 左偏移 S2 ⇒ 选项文字起点约 $pad + S19
-    # 副标题必须对齐到这条线，不能再用一个拍脑袋的 S24（会右偏 5px）
-    $subX = $pad + (S 19)
-    $subW = $inner - (S 19)
-    $rbW  = $inner - (S 2)
-    foreach ($m in $modes) {
-        $rb = New-Object System.Windows.Forms.RadioButton
-        $rb.Text = $m.Text
-        $rb.AutoSize = $false
-        $rb.Size = New-Object System.Drawing.Size($rbW, (S 24))
-        $rb.CheckAlign = 'MiddleLeft'
-        $rb.TextAlign = 'MiddleLeft'
-        $rb.ForeColor = $clrText
-        $rb.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
-        if ($m.Disabled) {
-            # 不用 Enabled=$false：WinForms 对禁用控件走 ControlPaint.DrawStringDisabled，
-            # 绕过 ClearType，字会发虚。AutoCheck=$false 保持启用态渲染，只是点了不选中。
-            $rb.AutoCheck = $false
-            $rb.ForeColor = $clrMuted
-        }
-        $rb.Checked = ($m.Key -eq $fallback.Mode)
-        $dlg.Controls.Add($rb)
-        switch ($m.Key) {
-            'independent' { $rbIndependent = $rb }
-            'linked'      { $rbLinked = $rb }
-            'inbox'       { $rbInbox = $rb }
-        }
-        $hSub = Get-TextHeight $m.Sub $fontSmall $subW
-        $lbSub = New-Object System.Windows.Forms.Label
-        $lbSub.AutoSize = $false
-        $lbSub.Text = $m.Sub
-        $lbSub.Font = $fontSmall
-        $lbSub.ForeColor = $clrMuted   # 副标题统一灰字；不可用项由 RadioButton 自身置灰区分
-        $lbSub.BackColor = [System.Drawing.Color]::Transparent
-        $lbSub.Location = New-Object System.Drawing.Point($subX, ($y + (S 24)))
-        $lbSub.Size = New-Object System.Drawing.Size($subW, $hSub)
-        $dlg.Controls.Add($lbSub)
-        $y += (S 24) + $hSub + (S 10)
-    }
+    $bd = New-ModeOptionDialog -Title '更新便携 Edge' -Lead @($leadL1, $leadL2) -Note $Note -Modes $modes -DefaultMode $fallback.Mode
+    $dlg = $bd.Dialog; $y = $bd.NextY; $w = $bd.W; $pad = $bd.Pad; $inner = $bd.Inner
+    $rbIndependent = $bd.Modes['independent']; $rbLinked = $bd.Modes['linked']; $rbInbox = $bd.Modes['inbox']
 
     # ── 完成后瘦身（勾选行：glyph 与文字拆两个控件，§7.2）──
     $y += (S 6)
@@ -3785,7 +3812,7 @@ function Invoke-Check([bool]$silent = $false) {
     } else {
         Set-Busy $true '检查更新…'
     }
-    Write-Log '正在查询线上版本（后台进行，界面可以继续操作）…'
+    Write-Log '正在查询线上版本（后台进行；这段时间按钮暂时不可点）…'
     $script:chkPs = [powershell]::Create()
     [void]$script:chkPs.AddScript($script:checkScript)
     $script:chkHandle = $script:chkPs.BeginInvoke()
@@ -3986,11 +4013,14 @@ function Invoke-Realign {
             $msgBack = '系统自带组件已回退到 ' + $integ.inboxVersion + '，而便携 Edge 是 ' + $integ.deployedVersion + '。' +
                        "`r`n`r`n" + '三合一要求「系统组件版本 ≥ 便携版」，现在这个方向反了，重新对齐也建不起来。' +
                        '为了不把便携版降到旧版本（会牵动浏览器数据兼容性），这里不做降级。' +
-                       "`r`n`r`n" + '建议改用「二合一」：文件仍是便携版 ' + $integ.deployedVersion + '，只是改为与系统硬链接共享。' +
-                       "`r`n`r`n" + '要现在切到「二合一」吗？'
-            $okBack = Show-DialogAsk '系统组件已回退，禁止降级' $msgBack '改用二合一' '暂不处理' -FocusCancel
-            if ($okBack) { [void](Invoke-SwitchStorageMode 'linked') }
-            else { Write-Log '已保留当前状态：三合一链接仍指向旧系统组件版本，可能与实际文件不符' 'warn' }
+                       "`r`n`r`n" + '点「暂不处理」= 保持现状，等系统组件追平后再点「重新对齐」。' +
+                       "`r`n" + '点「改用二合一」= 立刻恢复可用：文件仍是便携版 ' + $integ.deployedVersion +
+                       '，只是改为与系统硬链接共享（会弹一次 UAC）。'
+            # 主按钮给"不动"的一侧（2026-12-01 评审建议）：回退多因用户临时卸了有问题的 LCU，
+            # 不该诱导他为了消除一个提示而多占约 500 MB。
+            $ansKeep = Show-DialogAsk '系统组件已回退，禁止降级' $msgBack '暂不处理' '改用二合一'
+            if (-not $ansKeep) { [void](Invoke-SwitchStorageMode 'linked') }
+            else { Write-Log '已保持现状：等系统组件追平后再点「重新对齐」；想立刻恢复可用可切「二合一」' 'warn' }
             Update-StorageStatus
             return
         }
@@ -4003,56 +4033,38 @@ function Invoke-Realign {
         Update-StorageStatus
         return
     }
-    # 260+ 文件的链接操作不放 UI 线程（GUI 规范 §5）：拉自身的 -RunOnce AlignNow 子进程，父进程只轮询
-    $selfExe = $env:EP_EXEPATH
-    if (-not $selfExe -or -not (Test-Path -LiteralPath $selfExe)) {
-        Write-Log '拿不到面板 EXE 路径，无法后台对齐；请重开面板再试' 'err'
-        return
-    }
-    Set-Busy $true '重新对齐…'
-    try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $selfExe
-        $psi.Arguments = '-RunOnce AlignNow'
-        $psi.UseShellExecute = $false
-        $psi.WorkingDirectory = $pkgRoot
-        # 父进程不消费子进程输出：重定向会让 ~4 KB 管道缓冲写满后子进程永久阻塞（260+ 文件很容易打满）
-        $psi.RedirectStandardOutput = $false
-        $psi.RedirectStandardError = $false
-        $psi.EnvironmentVariables['EP_TEST_PKGROOT'] = $pkgRoot
-        $psi.EnvironmentVariables['EP_NO_PROMPT'] = '1'
-        $psi.EnvironmentVariables['EP_NO_PANEL_PROBE'] = '1'
-        if ($env:EP_RUNTIME) { $psi.EnvironmentVariables['EP_RUNTIME'] = $env:EP_RUNTIME }
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $swR = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $proc.HasExited) {
-            if ($script:closeRequested -or $form.IsDisposed) { try { $proc.Kill() } catch { }; break }
-            Start-Sleep -Milliseconds 150
-            [System.Windows.Forms.Application]::DoEvents()
-            try { $lblHint.Text = ('重新对齐中… 已 ' + [int]$swR.Elapsed.TotalSeconds + ' 秒（界面仍可用）') } catch { }
-            if ($swR.Elapsed.TotalSeconds -gt 180) { try { $proc.Kill() } catch { }; Write-Log '对齐超时，已中止' 'err'; break }
-        }
-        if ($proc.HasExited -and $proc.ExitCode -eq 0) { Write-Log '重新对齐完成' 'ok' }
-        elseif ($proc.HasExited) { Write-Log ('重新对齐返回码 ' + $proc.ExitCode + '，详见日志') 'warn' }
-    } catch { Write-Log ('重新对齐异常：' + $_.Exception.Message) 'err' }
-    finally { Set-Busy $false }
+    # 同版本断链：原地重建。走统一入口（非管理员时按需提权、收尾清理可一并勾选），
+    # 不再自己拉 -RunOnce AlignNow 子进程 —— 那条路要求面板本来就有管理员权限（v1.4.5 统一口径）。
+    [void](Invoke-InboxAlignNoDownload $integ.deployedVersion ('三合一链接已失效（' + $integ.reason + '），原地重建'))
     Update-StorageStatus
 }
 
 function Get-StorageModeState {
     <# 「切换存储模式」用的现状快照：模式（磁盘实测）+ 三档各自能不能选、为什么不能选。
        弹窗展示与执行前复核共用这一份判定，避免两处各写一半（v1.4.3 审查踩过同类问题）。 #>
+    param(
+        # -WithUpdate：给「更新并瘦身」弹窗用 —— 那条路径会下载到 inbox 版本，所以「便携版更低」不算不可用；
+        #              空包根（即将首次安装）同理。切换弹窗不下载，必须保持"低了就不能选"。
+        [switch]$WithUpdate
+    )
     $st = [pscustomobject]@{
         Mode = 'unknown'; ModeLabel = '未知'; LocalVer = ''; InboxVer = ''
         IsAdmin = $false; SameVolume = $true; PkgVol = ''; SysVol = ''
         CanLinked = $false; LinkedWhy = ''
         CanInbox = $false; InboxWhy = ''; InboxNewer = $false
-        VerDirSizeMB = 0
+        UacNote = ''; VerDirSizeMB = 0
     }
-    if ($script:noPackage -or -not $pkgRoot) { return $st }
+    # -WithUpdate：空包根（即将首次部署）也必须给出可用性 —— 否则"更新并瘦身"弹窗会把二合一/三合一
+    # 全灰掉、新用户只能选「独立」（2026-12-01 评审抓到的回归：这个 early return 让后面的 -WithUpdate
+    # 分支永远走不到）。切换弹窗（不带该开关）保持原语义：没有包就没有可切换的东西。
+    if ((-not $WithUpdate -and $script:noPackage) -or -not $pkgRoot) { return $st }
     $ed = Join-Path $pkgRoot 'Edge'
-    $st.Mode = Get-StorageModeQuick -EdgeDir $ed
-    $st.ModeLabel = Get-StorageModeLabel $st.Mode
+    if ($script:noPackage) {
+        $st.Mode = 'none'; $st.ModeLabel = '未安装'
+    } else {
+        $st.Mode = Get-StorageModeQuick -EdgeDir $ed
+        $st.ModeLabel = Get-StorageModeLabel $st.Mode
+    }
     $st.LocalVer = Get-LocalVersion
     $info = Get-InboxInfo
     $st.InboxVer = if ($info.complete) { [string]$info.version } else { '' }
@@ -4061,34 +4073,40 @@ function Get-StorageModeState {
     try { $st.PkgVol = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($pkgRoot)) } catch { $st.PkgVol = '' }
     $st.SameVolume = ((-not $st.SysVol) -or (-not $st.PkgVol)) -or ($st.SysVol -eq $st.PkgVol)
     # 版本目录体积（「断链复原要复制多少」的实测量，只在界面上开一次，别放到每次刷新里）
-    try {
-        $vd = Resolve-VersionDir $ed -AllowIncomplete
-        if ($vd) {
-            $sz = @(Get-ChildItem -LiteralPath $vd -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-            if ($sz) { $st.VerDirSizeMB = [int][math]::Round($sz / 1MB) }
-        }
-    } catch { $st.VerDirSizeMB = 0 }
+    if (-not $script:noPackage) {
+        try {
+            $vd = Resolve-VersionDir $ed -AllowIncomplete
+            if ($vd) {
+                $sz = @(Get-ChildItem -LiteralPath $vd -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+                if ($sz) { $st.VerDirSizeMB = [int][math]::Round($sz / 1MB) }
+            }
+        } catch { $st.VerDirSizeMB = 0 }
+    }
 
-    if (-not $st.IsAdmin) {
-        $st.CanLinked = $false; $st.LinkedWhy = '需以管理员身份运行（要写入系统 WebView2 目录）'
-    } elseif (-not $st.SameVolume) {
+    # v1.4.5 起不再因为"没以管理员身份运行"而置灰：执行时会按需弹一次 UAC（与「应用推荐策略」同一口径）
+    if (-not $st.IsAdmin) { $st.UacNote = '（执行时将弹一次 UAC）' }
+    if (-not $st.SameVolume) {
         $st.CanLinked = $false; $st.LinkedWhy = ('需与系统盘同卷（当前在 ' + $st.PkgVol + '，系统盘 ' + $st.SysVol + '）')
     } else { $st.CanLinked = $true }
 
     $vL = $null; $vI = $null
-    if (-not $st.IsAdmin) {
-        $st.CanInbox = $false; $st.InboxWhy = '需以管理员身份运行（要创建符号链接）'
-    } elseif (-not $info.complete) {
+    if (-not $info.complete) {
         $st.CanInbox = $false; $st.InboxWhy = ('系统组件不可用：' + $info.reason)
-    } elseif (-not [version]::TryParse($st.LocalVer, [ref]$vL)) {
-        $st.CanInbox = $false; $st.InboxWhy = '版本号未知（先完成一次安装或更新）'
     } elseif (-not [version]::TryParse($st.InboxVer, [ref]$vI)) {
         $st.CanInbox = $false; $st.InboxWhy = '读不到系统组件版本'
+    } elseif (-not [version]::TryParse($st.LocalVer, [ref]$vL)) {
+        # 空包根 / 版本号读不出来：更新流程会装到目标版本 → -WithUpdate 下可选用
+        $st.CanInbox = [bool]$WithUpdate
+        if (-not $WithUpdate) { $st.InboxWhy = '版本号未知（先完成一次安装或更新）' }
     } elseif ($vL -gt $vI) {
         $st.CanInbox = $false; $st.InboxWhy = ('便携版 ' + $st.LocalVer + ' 高于系统组件 ' + $st.InboxVer + '，不支持降级')
     } elseif ($vL -lt $vI) {
-        $st.CanInbox = $false; $st.InboxNewer = $true
-        $st.InboxWhy = ('需先把便携版更新到 ' + $st.InboxVer + '（点「更新并瘦身」选三合一）')
+        if ($WithUpdate) {
+            $st.CanInbox = $true          # 更新会下载到 inbox 版本，所以"便携版更低"不算不可用
+        } else {
+            $st.CanInbox = $false; $st.InboxNewer = $true
+            $st.InboxWhy = ('需先把便携版更新到 ' + $st.InboxVer + '（点「更新并瘦身」选三合一）')
+        }
     } else { $st.CanInbox = $true }
     return $st
 }
@@ -4112,73 +4130,24 @@ function Show-StorageModeDialog {
         return @{ Ok = $false; Mode = '' }
     }
 
-    $w = S 560; $pad = S 18; $inner = $w - 2 * $pad
-    $dlg = New-DialogBase '切换存储模式' $w
-
     $leadL1 = '当前模式：' + $st.ModeLabel + '（' + $(if ($st.LocalVer) { $st.LocalVer } else { '未安装' }) + '）'
     $leadL2 = '切换只在本机文件之间做链接或断链，不下载任何东西。'
-    $y = $pad
-    foreach ($t in @($leadL1, $leadL2)) {
-        $hT = Get-TextHeight $t $fontBase $inner
-        $lbT = New-Object System.Windows.Forms.Label
-        $lbT.AutoSize = $false
-        $lbT.Text = $t
-        $lbT.Font = $fontBase
-        $lbT.ForeColor = $clrText
-        $lbT.BackColor = [System.Drawing.Color]::Transparent
-        $lbT.Location = New-Object System.Drawing.Point($pad, $y)
-        $lbT.Size = New-Object System.Drawing.Size($inner, $hT)
-        $dlg.Controls.Add($lbT)
-        $y += $hT
-    }
-    $y += (S 10)
-
+    $defMode = if ($st.Mode -in @('independent', 'linked', 'inbox')) { $st.Mode } else { 'linked' }
     $copyMb = if ($st.VerDirSizeMB -gt 0) { $st.VerDirSizeMB } else { 552 }
     $modes = @(
         @{ Key = 'independent'; Text = '独立'; Disabled = $false
            Sub = $(if ($st.Mode -eq 'independent') { '已经各持一份真实副本（无需操作） · 约 ' + $copyMb + ' MB' }
                    else { '与系统各自一份真实副本 · 目标 ' + $st.LocalVer + ' · 断链需复制约 ' + $copyMb + ' MB' }) },
         @{ Key = 'linked'; Text = '二合一（推荐）'; Disabled = (-not $st.CanLinked)
-           Sub = $(if ($st.CanLinked) { '与系统 WebView2 硬链接共享 · 目标 ' + $st.LocalVer + ' · 原地建链，无需下载' }
+           Sub = $(if ($st.CanLinked) { '与系统 WebView2 硬链接共享 · 目标 ' + $st.LocalVer + ' · 原地建链，无需下载' + $st.UacNote }
                    else { $(if ($st.LinkedWhy) { $st.LinkedWhy } else { '当前不可用' }) }) },
         @{ Key = 'inbox'; Text = '三合一（省空间）'; Disabled = (-not $st.CanInbox)
-           Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' }
+           Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' + $st.UacNote }
                    else { $(if ($st.InboxWhy) { $st.InboxWhy } else { '当前不可用' }) }) }
     )
-    $subX = $pad + (S 19)
-    $subW = $inner - (S 19)
-    $rbW = $inner - (S 2)
-    $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
-    $defMode = if ($st.Mode -in @('independent', 'linked', 'inbox')) { $st.Mode } else { 'linked' }
-    foreach ($m in $modes) {
-        $rb = New-Object System.Windows.Forms.RadioButton
-        $rb.Text = $m.Text
-        $rb.AutoSize = $false
-        $rb.Size = New-Object System.Drawing.Size($rbW, (S 24))
-        $rb.CheckAlign = 'MiddleLeft'
-        $rb.TextAlign = 'MiddleLeft'
-        $rb.ForeColor = $clrText
-        $rb.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
-        if ($m.Disabled) { $rb.AutoCheck = $false; $rb.ForeColor = $clrMuted }
-        $rb.Checked = ($m.Key -eq $defMode)
-        $dlg.Controls.Add($rb)
-        switch ($m.Key) {
-            'independent' { $rbIndependent = $rb }
-            'linked'      { $rbLinked = $rb }
-            'inbox'       { $rbInbox = $rb }
-        }
-        $hSub = Get-TextHeight $m.Sub $fontSmall $subW
-        $lbSub = New-Object System.Windows.Forms.Label
-        $lbSub.AutoSize = $false
-        $lbSub.Text = $m.Sub
-        $lbSub.Font = $fontSmall
-        $lbSub.ForeColor = $clrMuted
-        $lbSub.BackColor = [System.Drawing.Color]::Transparent
-        $lbSub.Location = New-Object System.Drawing.Point($subX, ($y + (S 24)))
-        $lbSub.Size = New-Object System.Drawing.Size($subW, $hSub)
-        $dlg.Controls.Add($lbSub)
-        $y += (S 24) + $hSub + (S 10)
-    }
+    $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Modes $modes -DefaultMode $defMode
+    $dlg = $bd.Dialog; $y = $bd.NextY; $w = $bd.W
+    $rbIndependent = $bd.Modes['independent']; $rbLinked = $bd.Modes['linked']; $rbInbox = $bd.Modes['inbox']
 
     [void](Add-DialogFooter $dlg $w ($y + (S 4)) '切换' 'primary' '取消')
     $res = $dlg.ShowDialog($form)
@@ -4200,7 +4169,7 @@ function Show-RuntimeCleanupDialog {
       .OUTPUTS
         @{ Ok; CleanOld; BlockUpdate; OldDirs; OldMB; Hosts }
     #>
-    param([Parameter(Mandatory)][string]$KeepVersion)
+    param([Parameter(Mandatory)][string]$KeepVersion, [switch]$BeforeBuild)
     $oldDirs = @(Get-RuntimeVersionDirs | Where-Object { $_.Name -ne $KeepVersion })
     $oldMB = 0.0
     foreach ($d in $oldDirs) { $oldMB += $d.SizeMB }
@@ -4209,12 +4178,20 @@ function Show-RuntimeCleanupDialog {
     if ($RunOnce -or -not $form -or $form.IsDisposed) { return $res }
 
     $w = S 560; $pad = S 18; $inner = $w - 2 * $pad
-    $dlg = New-DialogBase '三合一已建成，接着清理？' $w
+    $dlgTitle = if ($BeforeBuild) { '三合一收尾选项（可选）' } else { '三合一已建成，接着清理？' }
+    $dlg = New-DialogBase $dlgTitle $w
     $y = $pad
-    $leadLines = @(
-        ('现在系统 WebView2 指向 ' + $KeepVersion + '（已与便携 Edge 共用文件）。'),
-        '下面两步是可选收尾，都不影响已经建好的三合一。'
-    )
+    $leadLines = if ($BeforeBuild) {
+        @(
+            '接下来会建立三合一：便携 Edge 与系统自带组件共用同一份文件。',
+            '下面两步可选，只在建链成功之后才执行（先建后删，失败绝不动旧版本）。'
+        )
+    } else {
+        @(
+            ('现在系统 WebView2 指向 ' + $KeepVersion + '（已与便携 Edge 共用文件）。'),
+            '下面两步是可选收尾，都不影响已经建好的三合一。'
+        )
+    }
     foreach ($t in $leadLines) {
         $hT = Get-TextHeight $t $fontBase $inner
         $lbT = New-Object System.Windows.Forms.Label
@@ -4279,7 +4256,7 @@ function Show-RuntimeCleanupDialog {
     $chkBlock.Checked = $true
     $chkBlock.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
     $dlg.Controls.Add($chkBlock)
-    $tBlock = '禁用 EdgeUpdate 计划任务与更新服务（防止系统把完整版 WebView2 又装回来；随时可恢复）'
+    $tBlock = '禁用 EdgeUpdate 计划任务与更新服务（防止系统把完整版 WebView2 又装回来；只改启动类型，不删服务与任务，日后需要微软官方自动更新可手动恢复）'
     $hBlock = Get-TextHeight $tBlock $fontBase ($inner - (S 30))
     $lnkBlock = New-Object System.Windows.Forms.Label
     $lnkBlock.AutoSize = $false
@@ -4302,21 +4279,38 @@ function Show-RuntimeCleanupDialog {
     return $res
 }
 
-function Invoke-StorageModeApply([string]$Mode) {
+function Invoke-StorageModeApply {
     <# 真正执行一次模式切换：**不下载**，只在本机文件之间建链 / 断链。
-       由 -RunOnce StorageMode 的子进程调用（200+ 文件的符号链接操作不能占着 UI 线程）。 #>
+       两个调用方：① 提权/普通子进程（-RunOnce StorageRaise，见 Invoke-StorageRaiseFromFile）；
+                   ② 调试用的 -RunOnce StorageMode。
+       -CleanOld / -BlockUpdate 必须在**同一次**提权里做完（先建后删），否则用户要连点两次 UAC。
+       -Steps 收集给父进程复述的步骤（提权子进程的日志与父进程不在同一个文件里）。 #>
+    param(
+        [Parameter(Mandatory)][string]$Mode,
+        [string]$PkgRoot = '',
+        [string]$KeepVersion = '',
+        [switch]$CleanOld,
+        [switch]$BlockUpdate,
+        [System.Collections.ArrayList]$Steps = $null
+    )
+    $step = { param([string]$t) if ($null -ne $Steps) { [void]$Steps.Add($t) } }
+    $root = if ($PkgRoot) { $PkgRoot } else { $pkgRoot }
     if (-not ($Mode -in @('independent', 'linked', 'inbox'))) { Write-Log ('未知存储模式：' + $Mode) 'err'; return $false }
-    if ($script:noPackage -or -not $pkgRoot) { Write-Log '没有便携 Edge，无法切换存储模式' 'err'; return $false }
-    $ed = Join-Path $pkgRoot 'Edge'
+    if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root 'Edge'))) {
+        Write-Log ('没有便携 Edge（' + $(if ($root) { $root } else { '包根为空' }) + '），无法切换存储模式') 'err'
+        return $false
+    }
+    $ed = Join-Path $root 'Edge'
     $verDir = Resolve-VersionDir $ed -AllowIncomplete
     if (-not $verDir) { Write-Log '找不到版本目录，无法切换存储模式' 'err'; return $false }
     $ver = Split-Path $verDir -Leaf
     $rel = Get-RuntimeRelList
     Write-Log ('开始切换存储模式 → ' + (Get-StorageModeLabel $Mode) + '（' + $ver + '）')
 
+    $applied = $false
     if ($Mode -eq 'independent') {
         # 断链复原要按体积复制（msedge.dll 一份就 385 MB），先看盘上够不够
-        $freeMB = Get-DriveFreeMB $pkgRoot
+        $freeMB = Get-DriveFreeMB $root
         if ($null -ne $freeMB -and $freeMB -lt 1024) {
             Write-Log ('可用空间不足：' + [math]::Round($freeMB / 1024, 1) + ' GB（断链复原需要约 1 GB 周转）') 'err'
             return $false
@@ -4324,108 +4318,288 @@ function Invoke-StorageModeApply([string]$Mode) {
         $det = Invoke-StorageDetach -Dir $verDir -DropMarker
         if (-not $det.ok) { Write-Log ('便携侧断链未完成：' + $det.reason) 'err'; return $false }
         Write-Log ('便携侧已复原为真实副本：' + $det.materialized + ' 个文件') 'ok'
+        & $step ('便携侧断链复原 ' + $det.materialized + ' 个文件')
         $rtDir = Join-Path (Get-RuntimeAppDir) $ver
         if (Test-Path -LiteralPath (Join-Path $rtDir '.inbox-link.json')) {
             $rr = Invoke-StorageDetach -Dir $rtDir -DropMarker
-            if ($rr.ok) { Write-Log ('系统运行时也复原为真实副本：' + $rr.materialized + ' 个文件（不留死链）') 'ok' }
-            else { Write-Log ('系统运行时复原未完成（' + $rr.reason + '），请稍后重试') 'warn' }
+            if ($rr.ok) {
+                Write-Log ('系统运行时也复原为真实副本：' + $rr.materialized + ' 个文件（不留死链）') 'ok'
+                & $step ('系统运行时断链复原 ' + $rr.materialized + ' 个文件')
+            } else {
+                Write-Log ('系统运行时复原未完成（' + $rr.reason + '），请稍后重试') 'warn'
+                & $step ('系统运行时复原未完成：' + $rr.reason)
+            }
         }
         Save-StorageCfg @{ mode = 'independent'; inboxVersion = '' }
         Write-Log '独立模式完成：便携包与系统 WebView2 各持一份真实副本' 'ok'
-        return $true
+        $applied = $true
     }
-
-    if ($Mode -eq 'linked') {
+    elseif ($Mode -eq 'linked') {
         # 二合一的源必须是真实文件：先把可能残留的三合一符号链接断掉，再建硬链接
         $det = Invoke-StorageDetach -Dir $verDir -DropMarker
         if (-not $det.ok) { Write-Log ('便携侧断链未完成：' + $det.reason) 'err'; return $false }
-        if ($det.materialized -gt 0) { Write-Log ('便携侧已复原 ' + $det.materialized + ' 个文件（硬链接的源必须是真实文件）') }
+        if ($det.materialized -gt 0) {
+            Write-Log ('便携侧已复原 ' + $det.materialized + ' 个文件（硬链接的源必须是真实文件）')
+            & $step ('便携侧复原 ' + $det.materialized + ' 个文件')
+        }
         $rr = Invoke-RuntimeHardLinkSync -EdgeDir $ed -Version $ver -ProfileRel $rel
         if ($rr.ok) {
-            Write-Log ('二合一完成：新硬链接 ' + $rr.linked + ' 个、已就绪 ' + $rr.alreadyLinked + ' 个、补副本 ' + $rr.fallbackCopied + ' 个') 'ok'
+            Write-Log ('二合一完成：新硬链接 ' + $rr.linked + ' 个、已就绪 ' + $rr.alreadyLinked + ' 个' + $(if ($rr.locked -gt 0) { '、未替换 ' + $rr.locked + ' 个' } else { '' })) 'ok'
+            & $step ('二合一：硬链接 ' + $rr.linked + ' 个、已就绪 ' + $rr.alreadyLinked + ' 个' + $(if ($rr.locked -gt 0) { '、未替换 ' + $rr.locked + ' 个（见日志）' } else { '' }))
             Save-StorageCfg @{ mode = 'linked'; inboxVersion = '' }
-            return $true
+            $applied = $true
+        } else {
+            Write-Log ('二合一未完成：' + $rr.reason) 'err'
+            return $false
         }
-        Write-Log ('二合一未完成：' + $rr.reason) 'err'
-        return $false
+    }
+    else {
+        # inbox（三合一）
+        $re = Invoke-EdgeInboxAlign -EdgeDir $ed
+        if (-not $re.ok) { Write-Log ('便携侧三合一失败：' + $re.reason + '；便携 Edge 保持原样') 'err'; return $false }
+        Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok'
+        & $step ('便携 Edge 三合一 ' + $re.linked + ' 个文件')
+        $ri = Invoke-RuntimeInboxAlign -Version $ver -ProfileRel $rel
+        if (-not $ri.ok) { Write-Log ('运行时三合一失败：' + $ri.reason) 'err'; return $false }
+        Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok'
+        & $step ('运行时三合一 ' + $ri.linked + ' 个文件')
+        Save-StorageCfg @{ mode = 'inbox'; inboxVersion = $ver }
+        $applied = $true
     }
 
-    # inbox（三合一）
-    $re = Invoke-EdgeInboxAlign -EdgeDir $ed
-    if (-not $re.ok) { Write-Log ('便携侧三合一失败：' + $re.reason + '；便携 Edge 保持原样') 'err'; return $false }
-    Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok'
-    $ri = Invoke-RuntimeInboxAlign -Version $ver -ProfileRel $rel
-    if (-not $ri.ok) { Write-Log ('运行时三合一失败：' + $ri.reason) 'err'; return $false }
-    Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok'
-    Save-StorageCfg @{ mode = 'inbox'; inboxVersion = $ver }
+    if (-not $applied) { return $false }
+
+    # ── 收尾：只有建链成功之后才允许执行（先建后删）──
+    if ($CleanOld) {
+        $keep = if ($KeepVersion) { $KeepVersion } else { $ver }
+        $rm = Remove-OldRuntimeVersions -KeepVersion $keep
+        if ($rm.ok) {
+            Write-Log ('已清理旧运行时目录 ' + $rm.removed + ' 个，释放约 ' + $rm.freedMB + ' MB') 'ok'
+            & $step ('清理旧运行时目录 ' + $rm.removed + ' 个（' + $rm.freedMB + ' MB）')
+        } else {
+            Write-Log ('旧运行时目录未清理：' + $rm.reason) 'warn'
+            & $step ('旧运行时目录未清理：' + $rm.reason)
+        }
+    }
+    if ($BlockUpdate) {
+        $bl = Set-EdgeUpdateBlocked
+        if ($bl.ok) {
+            Write-Log ('已禁用 EdgeUpdate 计划任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个（防系统装回完整版）') 'ok'
+            & $step ('防重装：任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个')
+        } else {
+            Write-Log ('防重装未生效：' + $bl.reason) 'warn'
+            & $step ('防重装未生效：' + $bl.reason)
+        }
+    }
     return $true
 }
 
-function Invoke-StorageModeChild([string]$Mode, [int]$timeoutSec = 300) {
-    <# 把模式切换丢给自身 EXE 的子进程（-RunOnce StorageMode）：260+ 文件 I/O 不放 UI 线程。
-       父进程只轮询，界面全程可拖动/关闭。 #>
+function Invoke-StorageModeChild {
+    <#
+      .SYNOPSIS
+        把模式切换（含可选的收尾清理）交给自身 EXE 的子进程；要写系统目录且当前不是管理员时走 UAC 提权。
+      .DESCRIPTION
+        参数与结果都走 JSON 文件：`Start-Process -Verb RunAs`（内部是 UseShellExecute）
+        **不继承环境变量**，跨完整性级别也常常读不到子进程 ExitCode，所以只认结果文件。
+        UAC 被取消（Win32 1223）单独识别成 cancelled，不报成失败。
+      .OUTPUTS
+        ok / cancelled / reason / steps
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Mode,
+        [hashtable]$Opt = @{},
+        [string]$KeepVersion = '',
+        [int]$timeoutSec = 300
+    )
+    $out = [pscustomobject]@{ ok = $false; cancelled = $false; reason = ''; steps = @() }
     $selfExe = $env:EP_EXEPATH
     if (-not $selfExe -or -not (Test-Path -LiteralPath $selfExe)) {
         Write-Log '拿不到面板 EXE 路径，无法后台切换存储模式；请重开面板再试' 'err'
-        return $false
+        $out.reason = '拿不到面板 EXE 路径'
+        return $out
     }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $selfExe
-    $psi.Arguments = '-RunOnce StorageMode'
-    $psi.UseShellExecute = $false
-    $psi.WorkingDirectory = $pkgRoot
-    $psi.RedirectStandardOutput = $false
-    $psi.RedirectStandardError = $false
-    $psi.EnvironmentVariables['EP_TEST_PKGROOT'] = $pkgRoot
-    $psi.EnvironmentVariables['EP_STORAGE_MODE'] = $Mode
-    $psi.EnvironmentVariables['EP_NO_PROMPT'] = '1'
-    $psi.EnvironmentVariables['EP_NO_PANEL_PROBE'] = '1'
-    if ($env:EP_RUNTIME) { $psi.EnvironmentVariables['EP_RUNTIME'] = $env:EP_RUNTIME }
-    $ok = $false
+    $ver = if ($KeepVersion) { $KeepVersion } else { Get-LocalVersion }
+    $needElev = (-not (Test-PanelAdmin)) -and (Test-StorageModeNeedsAdmin -Mode $Mode -Version $ver)
+    # 只传"随机后缀"、不传路径：Host.cs 把命令行 join 成 EP_ARGS 时会丢引号，
+    # 路径里一旦有空格（用户名带空格 / 自定义 TEMP）就会解析错。两边各自用 %TEMP% 拼同一个文件名。
+    $stamp = ([guid]::NewGuid().ToString('N')).Substring(0, 12)
+    $reqFile = Join-Path $env:TEMP ('ep-req-' + $stamp + '.json')
+    $resFile = Join-Path $env:TEMP ('ep-res-' + $stamp + '.json')
+    $req = [ordered]@{
+        schema      = 1
+        mode        = $Mode
+        pkgRoot     = $pkgRoot
+        keepVersion = $ver
+        cleanOld    = [bool]$Opt.CleanOld
+        blockUpdate = [bool]$Opt.BlockUpdate
+        runtimeDir  = $(if ($env:EP_RUNTIME) { [string]$env:EP_RUNTIME } else { '' })
+        resultFile  = $resFile
+        requestedAt = (Get-Date).ToString('o')
+    }
+    try {
+        [IO.File]::WriteAllText($reqFile, ($req | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $resFile) { Remove-Item -LiteralPath $resFile -Force -ErrorAction Stop }
+    } catch {
+        Write-Log ('准备切换参数失败：' + $_.Exception.Message) 'err'
+        $out.reason = $_.Exception.Message
+        return $out
+    }
+
+    # 调用方可能已经在忙（Invoke-UpdateNow 全程持锁）：这时不能由我们把锁解开，
+    # 否则子进程一结束主界面就解锁，而更新流程后面还要跑瘦身/复核/策略检查 → 用户一点就并发互踩。
+    $wasBusy = [bool]$script:isBusy
     Set-Busy $true ('切换存储模式 → ' + (Get-StorageModeLabel $Mode) + '…')
     try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $swR = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $proc.HasExited) {
-            if ($script:closeRequested -or $form.IsDisposed) { try { $proc.Kill() } catch { }; break }
-            Start-Sleep -Milliseconds 150
-            [System.Windows.Forms.Application]::DoEvents()
-            try { $lblHint.Text = ('切换存储模式中… 已 ' + [int]$swR.Elapsed.TotalSeconds + ' 秒（界面仍可用）') } catch { }
-            if ($swR.Elapsed.TotalSeconds -gt $timeoutSec) { try { $proc.Kill() } catch { }; Write-Log '切换存储模式超时，已中止（详见日志）' 'err'; break }
+        if ($needElev) { Write-Log '这一步要写系统 WebView2 目录，正在请求管理员权限（UAC）…' 'warn' }
+        $spArgs = @{
+            FilePath         = $selfExe
+            ArgumentList     = ('-RunOnce StorageRaise -Stamp ' + $stamp)
+            WorkingDirectory = $pkgRoot
+            PassThru         = $true
         }
-        if ($proc.HasExited -and $proc.ExitCode -eq 0) {
-            $ok = $true
-            Write-Log ('存储模式已切到：' + (Get-StorageModeLabel $Mode)) 'ok'
-        } elseif ($proc.HasExited) {
-            Write-Log ('切换存储模式返回码 ' + $proc.ExitCode + '，详见日志') 'warn'
+        if ($needElev) { $spArgs['Verb'] = 'runas' }
+        $proc = Start-Process @spArgs
+        $swR = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $resFile)) {
+            if ($script:closeRequested -or $form.IsDisposed) { break }
+            $alive = $true
+            try { $alive = -not $proc.HasExited } catch { $alive = $true }
+            if (-not $alive) { Start-Sleep -Milliseconds 400; break }   # 已退出：给结果文件一点落盘时间
+            Start-Sleep -Milliseconds 200
+            [System.Windows.Forms.Application]::DoEvents()
+            try { $lblHint.Text = ('切换存储模式中… 已 ' + [int]$swR.Elapsed.TotalSeconds + ' 秒') } catch { }
+            if ($swR.Elapsed.TotalSeconds -gt $timeoutSec) {
+                Write-Log ('切换存储模式超时（>' + $timeoutSec + ' 秒），已中止等待；详见日志') 'err'
+                break
+            }
         }
     } catch {
-        Write-Log ('切换存储模式异常：' + $_.Exception.Message) 'err'
+        $code = 0
+        try { $code = [int]$_.Exception.NativeErrorCode } catch { $code = 0 }
+        if ($code -eq 1223 -or ($_.Exception.Message -match '取消|cancel')) {
+            $out.cancelled = $true
+            Write-Log '已取消提权：存储模式与系统文件均未改动' 'warn'
+        } else {
+            $out.reason = $_.Exception.Message
+            Write-Log ('拉起切换子进程失败：' + $_.Exception.Message) 'err'
+        }
     } finally {
-        Set-Busy $false
+        if (-not $wasBusy) { Set-Busy $false }
     }
-    return $ok
+
+    if (Test-Path -LiteralPath $resFile) {
+        try {
+            $r = Get-Content -LiteralPath $resFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $out.ok = [bool]$r.ok
+            $out.reason = [string]$r.reason
+            $out.steps = @($r.steps)
+        } catch { Write-Log ('读结果文件失败：' + $_.Exception.Message) 'warn' }
+    } elseif (-not $out.cancelled -and -not $out.reason) {
+        $out.reason = '子进程没有留下结果文件（可能被安全软件拦下，或提权被系统拒绝）'
+    }
+    # 提权子进程的日志与父进程不在同一文件，把它的步骤复述到这里，用户只看一个日志就够
+    foreach ($s in @($out.steps)) { if ($s) { Write-Log ('  · ' + [string]$s) } }
+    if ($out.ok) { Write-Log ('存储模式已切到：' + (Get-StorageModeLabel $Mode)) 'ok' }
+    elseif ($out.reason) { Write-Log ('存储模式未切换：' + $out.reason) 'warn' }
+    foreach ($f in @($reqFile, $resFile)) {
+        try {
+            if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop }
+        } catch {
+            Write-Log ('清理临时文件失败（' + $f + '）：' + $_.Exception.Message) 'info' -Det
+        }
+    }
+    return $out
 }
 
 function Invoke-SwitchStorageMode([string]$Mode) {
-    <# 弹窗选中后的执行入口：先按最新状态复核一次（用户可能刚更新过），再交给子进程。 #>
+    <# 弹窗选中后的执行入口：先按最新状态复核，再问收尾选项，最后一次子进程（必要时只要一次 UAC）做完。 #>
     $st = Get-StorageModeState
     if ($Mode -eq $st.Mode) { Write-Log ('当前已经是' + (Get-StorageModeLabel $Mode) + '模式，无需切换') 'ok'; return $true }
     if ($Mode -eq 'linked' -and -not $st.CanLinked) { Write-Log ('不能切到二合一：' + $st.LinkedWhy) 'warn'; return $false }
     if ($Mode -eq 'inbox' -and -not $st.CanInbox) { Write-Log ('不能切到三合一：' + $st.InboxWhy) 'warn'; return $false }
-    $ok = Invoke-StorageModeChild -Mode $Mode
-    Update-StatusAsync
-    if ($ok -and $Mode -eq 'inbox') {
-        # 三合一建成之后才轮到「删旧版 + 防重装」（先建后删）
-        try {
-            $cl = Show-RuntimeCleanupDialog -KeepVersion $st.LocalVer
-            if ($cl.Ok) {
-                if ($cl.CleanOld) { [void](Remove-OldRuntimeVersions -KeepVersion $st.LocalVer) }
-                if ($cl.BlockUpdate) { [void](Set-EdgeUpdateBlocked) }
-            }
-        } catch { Write-Log ('运行时清理对话框异常（不影响使用）：' + $_.Exception.Message) 'warn' }
+    $opt = @{}
+    if ($Mode -eq 'inbox' -and -not $RunOnce) {
+        # 收尾选项**先问**：这样"建链 + 删旧版 + 防重装"在同一次提权里做完，不必连弹两次 UAC
+        $co = Show-RuntimeCleanupDialog -KeepVersion $st.LocalVer -BeforeBuild
+        if ($co.Ok) {
+            $opt.CleanOld = [bool]$co.CleanOld
+            $opt.BlockUpdate = [bool]$co.BlockUpdate
+        }
     }
-    return $ok
+    $r = Invoke-StorageModeChild -Mode $Mode -Opt $opt
+    Update-StatusAsync
+    return [bool]$r.ok
+}
+
+function Invoke-StorageRaiseFromFile {
+    <#
+      .SYNOPSIS
+        提权/普通子进程的执行体：读请求 JSON → 建链或断链（成功后按需删旧版、禁用 EdgeUpdate）→ 写结果 JSON。
+      .DESCRIPTION
+        为什么必须走文件：`Start-Process -Verb RunAs` 用的是 ShellExecute，**不继承环境变量**；
+        跨完整性级别也常常读不到子进程 ExitCode。所以参数与结果都落在 %TEMP%，退出码只作辅助。
+      .OUTPUTS
+        进程退出码：0 成功 / 1 失败
+    #>
+    param([string]$ArgFile = '')
+    $steps = New-Object System.Collections.ArrayList
+    $res = [ordered]@{ schema = 1; ok = $false; mode = ''; reason = ''; steps = @(); finishedAt = '' }
+    $req = $null
+    $resultFile = ''
+    try {
+        if (-not $ArgFile -or -not (Test-Path -LiteralPath $ArgFile)) { throw ('参数文件不存在：' + $ArgFile) }
+        $req = Get-Content -LiteralPath $ArgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $resultFile = [string]$req.resultFile
+        $res.mode = [string]$req.mode
+        if ($req.runtimeDir) { $env:EP_RUNTIME = [string]$req.runtimeDir }   # 与父进程共用缓存目录
+    } catch {
+        $res.reason = '读取请求失败：' + $_.Exception.Message
+        Write-Log $res.reason 'err'
+        return 1
+    }
+    Write-Log ('存储模式子进程启动：' + $res.mode + '；包根 ' + [string]$req.pkgRoot +
+               $(if ($req.cleanOld) { '；将清理旧运行时' } else { '' }) +
+               $(if ($req.blockUpdate) { '；将禁用 EdgeUpdate' } else { '' }))
+    try {
+        $okApply = Invoke-StorageModeApply -Mode ([string]$req.mode) -PkgRoot ([string]$req.pkgRoot) `
+                        -KeepVersion ([string]$req.keepVersion) `
+                        -CleanOld:([bool]$req.cleanOld) -BlockUpdate:([bool]$req.blockUpdate) -Steps $steps
+        $res.ok = [bool]$okApply
+        if (-not $okApply) { $res.reason = '模式切换未完成（详见日志）' }
+    } catch {
+        $res.reason = $_.Exception.Message
+        Write-Log ('存储模式子进程异常：' + $_.Exception.Message) 'err'
+    }
+    $res.steps = @($steps)
+    $res.finishedAt = (Get-Date).ToString('o')
+    if ($resultFile) {
+        try {
+            [IO.File]::WriteAllText($resultFile, ($res | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        } catch { Write-Log ('写结果文件失败：' + $_.Exception.Message) 'err' }
+    }
+    if ($res.ok) { Write-Log ('存储模式子进程完成：' + (Get-StorageModeLabel ([string]$res.mode))) 'ok' }
+    return $(if ($res.ok) { 0 } else { 1 })
+}
+
+function Invoke-InboxAlignNoDownload([string]$Version, [string]$Why) {
+    <# 同版本三合一的「原地建链 / 原地重建」：不下载、不覆盖任何程序文件，只做链接。
+       收尾清理（删旧版 + 防重装）与建链合并成同一次提权；建链失败则什么都不清（先建后删）。 #>
+    Write-Log $Why 'warn'
+    $opt = @{}
+    if (-not $RunOnce) {
+        $co = Show-RuntimeCleanupDialog -KeepVersion $Version -BeforeBuild
+        if ($co.Ok) {
+            $opt.CleanOld = [bool]$co.CleanOld
+            $opt.BlockUpdate = [bool]$co.BlockUpdate
+        }
+    }
+    $r = Invoke-StorageModeChild -Mode 'inbox' -Opt $opt -KeepVersion $Version
+    if ($r.ok) {
+        Write-Log ('三合一已就绪（' + $Version + '，未下载任何文件）') 'ok'
+        Save-StorageCfg @{ mode = 'inbox'; inboxVersion = $Version }
+    }
+    Update-StatusAsync
+    return [bool]$r.ok
 }
 
 function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
@@ -4455,41 +4629,17 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         $bkKeepTxt = try { [string](Normalize-Keep (Get-BackupCfg).keep) } catch { '3' }
         $noteBk = ('更新前会自动备份用户数据（按保留份数 ' + $bkKeepTxt + ' 份清理更早的备份包）。')
 
-        # 三合一可用性：版本不得高于 inbox（严禁向下跨版本降级），且 inbox 必须完整
-        $inboxInfo = Get-InboxInfo
-        $inboxVer = if ($inboxInfo.complete) { [string]$inboxInfo.version } else { '' }
-        $inboxUsable = $false
-        $isAdmin = Test-PanelAdmin   # 写 Program Files + 建符号链接都需要管理员，先判掉，别让用户下完包才失败
-        $inboxWhy = ''
-        if (-not $inboxInfo.complete) {
-            $inboxWhy = '系统组件不完整（' + $inboxInfo.reason + '）'
-        } elseif (-not $isAdmin) {
-            $inboxWhy = '需以管理员身份运行（需写入系统目录并创建符号链接）'
-        } elseif (-not $inboxVer) {
-            $inboxWhy = '读不到系统组件版本'
-        } else {
-            $vLocal = $null; $vInbox = $null
-            try { if ($local) { $vLocal = [version]$local }; $vInbox = [version]$inboxVer } catch { }
-            if ($vLocal -and $vInbox -and ($vLocal -gt $vInbox)) {
-                $inboxWhy = ('便携版 (' + $local + ') 高于系统组件 (' + $inboxVer + ')，不支持降级；需等系统更新追平后再启用')
-            } else {
-                $inboxUsable = $true
-            }
-        }
-
-        # 卷判定：二合一靠硬链接，必须与系统盘同卷；三合一是符号链接，跨卷合法（2026-12-01）
-        $sysVol = ''; $pkgVol = ''
-        try { $sysVol = [System.IO.Path]::GetPathRoot($env:SystemRoot) } catch { }
-        try { $pkgVol = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($pkgRoot)) } catch { }
-        $linkedUsable = $true; $linkedWhy = ''
-        if (-not $isAdmin) {
-            $linkedUsable = $false
-            $linkedWhy = '需以管理员身份运行（需写入系统 WebView2 目录）'
-        }
-        if ($isAdmin -and $sysVol -and $pkgVol -and ($pkgVol -ne $sysVol)) {
-            $linkedUsable = $false
-            $linkedWhy = ('需与系统盘同卷（当前在 ' + $pkgVol + '，系统盘 ' + $sysVol + '），跨卷请选「独立」或「三合一」')
-        }
+        # 三档可用性统一由 Get-StorageModeState 判定（v1.4.5 清理）：这里不再另写一份，
+        # 否则改规则时很容易只改一边 —— B4「更新弹窗仍按 isAdmin 置灰」就是这么漏的。
+        # -WithUpdate：本弹窗会下载到目标版本，所以「便携版更低 / 空包根」都算可选用。
+        $stS = Get-StorageModeState -WithUpdate
+        $inboxVer    = $stS.InboxVer
+        $inboxUsable = $stS.CanInbox
+        $inboxWhy    = $stS.InboxWhy
+        $linkedUsable = $stS.CanLinked
+        $linkedWhy    = $stS.LinkedWhy
+        $uacNote      = $stS.UacNote
+        $isAdmin      = $stS.IsAdmin
         $pkg0 = $null
         $lastStorage = Get-StorageCfg
         $stableShown = if ($target) { $target.version } else { $inboxVer }
@@ -4501,7 +4651,7 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         }
         $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
                  -InboxUsable $inboxUsable -InboxWhy $inboxWhy -DefaultMode $defaultMode `
-                 -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy
+        -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy -UacNote $uacNote
         if (-not $opt.Ok) { Write-Log '已取消更新'; return }
         $storageMode = $opt.Mode
         $withSlim = [bool]$opt.WithSlim
@@ -4518,12 +4668,10 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
                         Write-Log ('已是同版本三合一（' + $inboxVer + '）且链接完好，无需重装，已跳过下载') 'ok'
                         return
                     }
-                    Write-Log ('三合一链接已失效（' + $integNow.reason + '），原地重建，不下载') 'warn'
-                    if (Invoke-StorageModeChild -Mode 'inbox') { Write-Log '三合一已原地重建（未下载任何文件）' 'ok' }
+                    [void](Invoke-InboxAlignNoDownload $local ('三合一链接已失效（' + $integNow.reason + '），原地重建，不下载'))
                     return
                 }
-                Write-Log ('便携版已是 ' + $local + '（与系统组件同版本），原地建链，不下载') 'ok'
-                if (Invoke-StorageModeChild -Mode 'inbox') { Write-Log '三合一已建立（未下载任何文件）' 'ok' }
+                [void](Invoke-InboxAlignNoDownload $local ('便携版已是 ' + $local + '（与系统组件同版本），原地建链，不下载'))
                 return
             }
             # 目标版本必须锁定为 inbox 版本：用最新 Stable 会被下面的版本护栏拦下，三合一永远进不去
@@ -4835,49 +4983,37 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                 Write-Log '提示：AppContainer 目录权限未能自动补齐。若以后出现「能开但全白屏」，请以管理员身份运行：' 'warn'
                 Write-Log ('  icacls "' + $edgeRoot + '" /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)"') 'warn'
             }
-            # ── 运行时 / 便携 Edge 的存储模式同步（必须在瘦身之前：瘦身会删掉 msedgewebview2.exe 与 zh-TW.pak）──
-            try {
-                $relList = Get-RuntimeRelList
-                # 只有真正生效的模式才写进配置 —— 否则下次默认选中一个从未成功的模式
-                $storageOk = $false
-                if ($storageMode -eq 'linked') {
-                    $rr = Invoke-RuntimeHardLinkSync -EdgeDir $edgeRoot -Version $new -ProfileRel $relList -FallbackDir (Join-Path $edgeRoot $new)
-                    if ($rr.ok) { Write-Log ('运行时已联动便携 Edge：硬链接 ' + $rr.linked + ' 个、补副本 ' + $rr.fallbackCopied + ' 个') 'ok'; $storageOk = $true }
-                    else { Write-Log ('运行时联动未完成（' + $rr.reason + '）；WebView2 保持原样，本次不记录该模式') 'warn' }
-                } elseif ($storageMode -eq 'inbox') {
-                    $ri = Invoke-RuntimeInboxAlign -Version $new -ProfileRel $relList
-                    if ($ri.ok) { Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok' }
-                    else { Write-Log ('运行时三合一未完成（' + $ri.reason + '）；保持现状') 'warn' }
-                    $re = Invoke-EdgeInboxAlign -EdgeDir $edgeRoot
-                    if ($re.ok) { Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok' }
-                    else { Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；便携 Edge 保持独立文件') 'warn'; $storageMode = 'linked' }
-                    $storageOk = ($ri.ok -and $re.ok)
-                } else {
-                    Write-Log '独立模式：不做联动（若原来已是链接/三合一，需手动还原为完整副本）' 'warn'
-                    $storageOk = $true
+            # ── 运行时 / 便携 Edge 的存储模式联动（必须在瘦身之前：瘦身会删掉 msedgewebview2.exe 与 zh-TW.pak）──
+            # 这一步要写 Program Files、建链接、写注册表：非管理员时由子进程按需弹**一次** UAC
+            # （v1.4.5 起不再要求"整个面板以管理员身份运行"，与「应用推荐策略」同一口径）。
+            $storageOk = $false
+            if ($storageMode -eq 'linked' -or $storageMode -eq 'inbox') {
+                $optS = @{}
+                if ($storageMode -eq 'inbox' -and -not $RunOnce) {
+                    # 收尾选项先问，与建链合并进同一次提权；"先建后删"由子进程内部保证（建链失败不动旧版）
+                    $co = Show-RuntimeCleanupDialog -KeepVersion $new -BeforeBuild
+                    if ($co.Ok) {
+                        $optS.CleanOld = [bool]$co.CleanOld
+                        $optS.BlockUpdate = [bool]$co.BlockUpdate
+                    }
                 }
-                if ($storageOk) {
-                    Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
-                } else {
-                    Write-Log '存储模式未按预期生效：配置保持原值，下次仍按上次成功的模式处理' 'warn'
-                }
-            } catch {
-                Write-Log ('存储模式同步异常（不影响使用）：' + $_.Exception.Message) 'warn'
-            }
-            # ── 待办 #5：三合一建成之后才轮到「删旧版 + 防重装」──
-            # 顺序必须是先建后删：此刻新版本目录已建好、pv 已指向它，删旧版才是零空窗、可恢复的。
-            if ($storageOk -and $storageMode -eq 'inbox' -and -not $RunOnce) {
                 try {
-                    $cl = Show-RuntimeCleanupDialog -KeepVersion $new
-                    if ($cl.Ok) {
-                        if ($cl.CleanOld) { [void](Remove-OldRuntimeVersions -KeepVersion $new) }
-                        if ($cl.BlockUpdate) { [void](Set-EdgeUpdateBlocked) }
-                    } else {
-                        Write-Log '已跳过运行时目录清理（旧版本目录仍在，之后可在「存储模式」里再处理）' 'warn'
+                    $sres = Invoke-StorageModeChild -Mode $storageMode -Opt $optS -KeepVersion $new
+                    $storageOk = [bool]$sres.ok
+                    if (-not $storageOk) {
+                        Write-Log ('存储模式联动未完成（' + $sres.reason + '）；便携 Edge 已更新到 ' + $new + '，运行时可稍后在「存储模式」里重试') 'warn'
                     }
                 } catch {
-                    Write-Log ('运行时清理对话框异常（不影响使用）：' + $_.Exception.Message) 'warn'
+                    Write-Log ('存储模式联动异常（不影响已更新的便携 Edge）：' + $_.Exception.Message) 'warn'
                 }
+            } else {
+                Write-Log '独立模式：不做联动（若原来已是链接/三合一，可用「存储模式」入口切回独立以复原真实副本）' 'warn'
+                $storageOk = $true
+            }
+            if ($storageOk) {
+                Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
+            } else {
+                Write-Log '存储模式未按预期生效：配置保持原值，下次仍按上次成功的模式处理' 'warn'
             }
             if ($withSlim) {
                 Write-Log '更新完成，接着执行「一键瘦身 + 关闭组件更新」…'
@@ -5526,16 +5662,13 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
                 'CheckAsync' { Invoke-Check; Start-AutoClose 20000 '自测：异步检查超时，关闭' }
                 'RefreshAsync' { Update-StatusAsync; Start-AutoClose 12000 '自测：异步刷新结束，关闭' }
                 'ApplyRecommended' { Apply-RecommendedPolicies }
-                'BackupAll' { Invoke-CleanAndBackup }
         'BackupPlain' { Invoke-CleanAndBackup $true }   # 自测：一次不加密的备份
         # 自测：加密备份（先写入固定测试密码，再强制备份）。用于回归验证 AES-256 与密码校验链路。
         'BackupEnc'   { try { Set-BackupPw 'EdgePanelTest123' } catch { }; Invoke-CleanAndBackup -Force }
         # 自测：zip 格式加密备份（ZipCrypto），验证 7za 的 zip 分支与文件名明文
         'BackupZip'   { try { Set-BackupPw 'EdgePanelTest123' } catch { }; $c = Get-BackupCfg; $c.fmt = 'zip'; Save-BackupCfg $c; Invoke-CleanAndBackup -Force }
-        'BackupForce' { Invoke-CleanAndBackup -Force }   # 自测：忽略指纹强制备份
         'BackupFull' { Invoke-CleanAndBackup -Force -Full }   # 自测：带本体完整包
         'BackupPanel' { Invoke-CleanAndBackup -Force -Panel }   # 自测：数据 + 面板
-        'BackupFullPanel' { Invoke-CleanAndBackup -Force -Full -Panel }   # 自测：数据 + 面板 + Edge 本体
         'Restore' { Invoke-RestoreBackup -Auto }   # 自测：恢复最新备份（跳过选包与提问）
         'RestoreTwice' {
             # R6 自测：连续两轮恢复压测，检验连续操作下是否退化/卡顿
@@ -5575,10 +5708,20 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
                 else { Write-Log ('运行时对齐失败（' + $riA.reason + '）') 'warn' }
             }
         }
+        'ModeState' {
+            # 自测/排障用：把三档可用性判定结果打一行（不建 UI、不下载）。
+            # 空包根场景靠它验证 -WithUpdate 是否真的生效（回归场景 empty-deploy 用）。
+            $stMS = Get-StorageModeState -WithUpdate
+            Write-Log ('模式状态：noPackage=' + [bool]$script:noPackage + ' Mode=' + $stMS.Mode +
+                        ' CanLinked=' + [bool]$stMS.CanLinked + ' CanInbox=' + [bool]$stMS.CanInbox +
+                        ' 同卷=' + [bool]$stMS.SameVolume + ' UacNote=' + [bool]$stMS.UacNote) 'ok'
+        }
         'StorageMode' {
-            # 子进程用（父进程 Invoke-StorageModeChild 拉起）：按 EP_STORAGE_MODE 切换一次存储模式，
-            # 只在本机文件之间建链/断链，不下载任何东西。退出码 0 由本脚本正常结束保证。
-            [void](Invoke-StorageModeApply ([string]$env:EP_STORAGE_MODE))
+            # 调试用入口（生产路径走 StorageRaise 快速通道）。**失败必须让退出码非 0**：
+            # v1.4.4 这里写成 [void](Invoke-StorageModeApply …) 把 $false 吞了 → 父进程以为建链成功，
+            # 接着引导用户删掉唯一可用的旧运行时，等于把机器弄成没有 WebView2（2026-12-01 评审抓到的实锤）。
+            $okSm = Invoke-StorageModeApply -Mode ([string]$env:EP_STORAGE_MODE)
+            if (-not $okSm) { $script:runOnceFail = $true }
         }
         'UpdateDialogSmoke' {
             # 自测：构造「更新选项」弹窗 → 1.5 秒后自动关掉 → 记录构造结果（不点任何业务按钮）
@@ -5588,7 +5731,7 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             $t3.Start()
             try {
                 $smokeLinked = -not ($env:EP_SMOKE_LINKED -eq '0')
-                $r3 = Show-UpdateOptionsDialog -CurVer '158.0.4370.45' -StableVer '999.0.0.1' -InboxVer (Get-InboxVersion) -InboxUsable $false -InboxWhy '自测：三合一不可用示例' -DefaultMode 'linked' -WithSlimDefault $true -Note '自测备注：更新前会备份' -LinkedUsable $smokeLinked -LinkedWhy '自测：二合一跨卷不可用示例' -AlwaysShow
+                $r3 = Show-UpdateOptionsDialog -CurVer '158.0.4370.45' -StableVer '999.0.0.1' -InboxVer (Get-InboxVersion) -InboxUsable $false -InboxWhy '自测：三合一不可用示例' -DefaultMode 'linked' -WithSlimDefault $true -Note '自测备注：更新前会备份' -LinkedUsable $smokeLinked -LinkedWhy '自测：二合一跨卷不可用示例' -UacNote '（执行时将弹一次 UAC）' -AlwaysShow
                 Write-Log ('更新弹窗冒烟：构造成功 Mode=' + $r3.Mode + ' WithSlim=' + $r3.WithSlim + ' LinkedUsable=' + $smokeLinked) 'ok'
             } catch {
                 Write-Log ('更新弹窗冒烟失败：' + $_.Exception.Message) 'err'
@@ -5621,7 +5764,7 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             try {
                 $keepV = Get-LocalVersion
                 if (-not $keepV) { $keepV = '0.0.0.0' }
-                $r5 = Show-RuntimeCleanupDialog -KeepVersion $keepV
+                $r5 = Show-RuntimeCleanupDialog -KeepVersion $keepV -BeforeBuild:($env:EP_SMOKE_BEFORE -eq '1')
                 Write-Log ('清理弹窗冒烟：构造成功 Ok=' + $r5.Ok + ' 旧目录=' + @($r5.OldDirs).Count + ' 旧体积=' + $r5.OldMB + ' MB') 'ok'
             } catch {
                 Write-Log ('清理弹窗冒烟失败：' + $_.Exception.Message) 'err'
@@ -5642,7 +5785,26 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
 })
 
 $form.ResumeLayout($false)
+
+# ---------------- 提权/普通子进程快速通道（v1.4.5）----------------
+# `Start-Process -Verb RunAs` 拉起的是本 EXE 自己，但子进程只做文件操作，不该再显示一整个窗体。
+# 放在 ShowDialog 之前：所有函数都已定义完毕，也不会触发 Add_Shown 的状态采集。
+if ($env:EP_ARGS -match '-RunOnce\s+StorageRaise') {
+    $argFile = ''
+    $stampArg = ''
+    $mArg = [regex]::Match([string]$env:EP_ARGS, '-ArgFile\s+"([^"]+)"')
+    if ($mArg.Success) { $argFile = $mArg.Groups[1].Value }
+    $mStamp = [regex]::Match([string]$env:EP_ARGS, '-Stamp\s+([0-9A-Za-z]+)')
+    if ($mStamp.Success) { $stampArg = $mStamp.Groups[1].Value }
+    if (-not $argFile -and $stampArg) { $argFile = Join-Path $env:TEMP ('ep-req-' + $stampArg + '.json') }
+    $rc = Invoke-StorageRaiseFromFile -ArgFile $argFile
+    exit $rc
+}
+
 [void]$form.ShowDialog()
+
+# -RunOnce 动作失败 → 进程以非 0 退出（父进程已改成以结果文件为准，这里只是让契约自洽）
+if ($script:runOnceFail) { exit 1 }
 
 
 

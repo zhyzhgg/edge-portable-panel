@@ -148,7 +148,7 @@ policy_key=Portable
 }
 
 # ---------------- 运行一次面板 ----------------
-function Invoke-Panel([string]$action, [string]$pkgRoot, [string]$runtime, [switch]$KeepRuntime) {
+function Invoke-Panel([string]$action, [string]$pkgRoot, [string]$runtime, [switch]$KeepRuntime, [hashtable]$ExtraEnv = @{}) {
     # -KeepRuntime：不清运行时目录。加密备份后要在同一次 runtime 里复用已存密码做恢复验证。
     if (-not $KeepRuntime -and (Test-Path -LiteralPath $runtime)) { Remove-Item -LiteralPath $runtime -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $runtime | Out-Null
@@ -166,6 +166,7 @@ function Invoke-Panel([string]$action, [string]$pkgRoot, [string]$runtime, [swit
     $psi.EnvironmentVariables['EP_NO_PROMPT'] = '1'
     $psi.EnvironmentVariables['EP_NO_PANEL_PROBE'] = '1'
     $psi.EnvironmentVariables['EP_NO_CLOSE_EDGE'] = '1'
+    if ($ExtraEnv) { foreach ($k in $ExtraEnv.Keys) { $psi.EnvironmentVariables[[string]$k] = [string]$ExtraEnv[$k] } }
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
@@ -229,6 +230,8 @@ function Test-ScenarioSlim {
     Assert-NoPath $sc '通配 *.sig 已删' (Join-Path $ver 'leftover.sig')
     Assert-NoPath $sc 'identity_proxy 里的 copilot 包已删' (Join-Path $ver 'identity_proxy\msedgecopilot_8wekyb3d8bbwe.msixbundle')
     Assert-Path $sc 'msedge.dll 保留' (Join-Path $ver 'msedge.dll')
+    # 2026-12-01：msedgewebview2.exe 是系统 WebView2 的宿主 exe，删了就没法切回「二合一」，改为保护
+    Assert-Path $sc 'msedgewebview2.exe 保留（保护名单）' (Join-Path $ver 'msedgewebview2.exe')
     Assert-Path $sc 'resources.pak 保留' (Join-Path $ver 'resources.pak')
     Assert-Path $sc '无关文件保留' (Join-Path $ver 'keepme.dat')
     Assert-Path $sc '用户数据保留' (Join-Path $pkg 'Data\Default\Bookmarks')
@@ -387,6 +390,20 @@ function Test-ScenarioSpecialPaths {
 
     if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
 }
+function Test-ScenarioEmptyDeployMode {
+    # 空目录全新部署：更新弹窗里「二合一/三合一」必须可用（不能被灰成"只能选独立"）。
+    # 回归点 2026-12-01：Get-StorageModeState 的 noPackage 早退把 -WithUpdate 分支整段短路了。
+    # 用 -RunOnce ModeState 直接读判定结果：不建 UI、不下载、不联网。
+    $sc = 'empty-deploy'
+    $pkg = Join-Path $workRoot 'emptydep\pkg'
+    New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+    $rt = Join-Path $workRoot 'emptydep\rt'
+    $r = Invoke-Panel 'ModeState' $pkg $rt
+    Assert-True $sc 'ModeState 退出码=0' ($r.Code -eq 0) ('实际 ' + $r.Code)
+    Assert-True $sc '空包根 + -WithUpdate → 二合一可用' ($r.Log -match 'CanLinked=True') ''
+    Assert-True $sc '空包根 + -WithUpdate → 三合一可用' ($r.Log -match 'CanInbox=True') ''
+    Assert-True $sc '空包根模式标为 none（不是 unknown）' ($r.Log -match 'Mode=none') ''
+}
 function Test-ScenarioRefresh {
     $sc = 'refresh'
     $pkg = New-Fixture (Join-Path $workRoot 'refresh\pkg')
@@ -420,6 +437,7 @@ $scenarios = [ordered]@{
     'clean'   = { Test-ScenarioClean }
     'backup'  = { Test-ScenarioBackup }
     'refresh' = { Test-ScenarioRefresh }
+    'emptydep' = { Test-ScenarioEmptyDeployMode }
     'paths'   = { Test-ScenarioSpecialPaths }
     'encrypted' = { Test-ScenarioEncrypted }
 }

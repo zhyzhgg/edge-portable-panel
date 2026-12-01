@@ -2,13 +2,14 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo ==================================================
-echo   便携 Edge 面板 v1.3.0 —— 一键编译
+echo   便携 Edge 面板 —— 一键编译
 echo ==================================================
 echo.
-if not exist "tools\7zr.exe" (
-    echo [提示] 未检测到 tools\7zr.exe。
-    echo 请将原仓库 tools\7zr.exe 复制到本目录的 tools\ 文件夹，
-    echo 或从 https://www.7-zip.org/a/7zr.exe 下载放入后再运行。
+if not exist "tools\7za.exe" (
+    echo [提示] 未检测到 tools\7za.exe（打包器，备份/恢复靠它）。
+    echo 请下载 7-Zip Extra（https://www.7-zip.org/download.html 或
+    echo https://github.com/ip7z/7zip/releases 的 7z*-extra.7z），
+    echo 把包内 x86 的 7za.exe 放到本目录的 tools\ 后再运行。
     echo.
     pause
     exit /b 1

@@ -68,7 +68,6 @@ $dirTargets = @(
 $fileTargets = @(
     'copilotapp.exe'
     'mscopilot.exe'
-    'msedgewebview2.exe'
     'elevation_service.exe'
     'notification_helper.exe'
     'msedge_pwa_launcher.exe'
@@ -101,6 +100,10 @@ $protectedNames = @(
     'msedge.exe', 'msedge.dll', 'msedge_elf.dll', 'msedge_elf_orig.dll', 'version.dll', 'msedge_proxy.exe',
     'resources.pak', 'msedge_100_percent.pak', 'msedge_200_percent.pak',
     'icudtl.dat', 'v8_context_snapshot.bin', 'msedge.ini', 'chrome++.ini',
+    # msedgewebview2.exe 只有 3~4 MB，但它是系统 WebView2 运行时的宿主 exe：
+    # 删掉之后便携包就再也切不回「二合一」（运行时目录会缺这个文件，DSH/Office/Teams 起不来）。
+    # 2026-12-01 评审：为省这几 MB 让"瘦身后随时切二合一"失效不划算，改为保护。
+    'msedgewebview2.exe',
     'update.bat', 'debloater-gui.bat', 'debloater-gui.ps1',
     'default-apps-multi-profile.bat', 'bypass_windows_defender.bat'
 )
