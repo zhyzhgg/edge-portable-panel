@@ -3890,8 +3890,9 @@ function Invoke-Realign {
         $psi.Arguments = '-RunOnce AlignNow'
         $psi.UseShellExecute = $false
         $psi.WorkingDirectory = $pkgRoot
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
+        # 父进程不消费子进程输出：重定向会让 ~4 KB 管道缓冲写满后子进程永久阻塞（260+ 文件很容易打满）
+        $psi.RedirectStandardOutput = $false
+        $psi.RedirectStandardError = $false
         $psi.EnvironmentVariables['EP_TEST_PKGROOT'] = $pkgRoot
         $psi.EnvironmentVariables['EP_NO_PROMPT'] = '1'
         $psi.EnvironmentVariables['EP_NO_PANEL_PROBE'] = '1'
@@ -3921,7 +3922,7 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
     if (-not $script:latestInfo -and -not $ForceInbox) { Write-Log '请先点「检查更新」' 'warn'; return }
     $target = if ($ForceInbox) { $null } else { $script:latestInfo }
     $local = Get-LocalVersion
-    if ($target.version -eq $local) { Write-Log '已经是最新版本，无需更新' 'ok'; return }
+    if ($target -and $target.version -eq $local) { Write-Log '已经是最新版本，无需更新' 'ok'; return }
     if ($script:noPackage -and -not $dry) {
         $safe = Test-SafeDeployDir $pkgRoot
         if (-not $safe.Ok) {
@@ -3996,14 +3997,24 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
             # 弹窗前若已取过同一版本，直接复用（避免重复打 API）
             $pkg = if ($pkg0 -and $pkg0.ok -and $pkg0.version -eq $inboxVer) { $pkg0 } else { Resolve-EdgePackageByVersion -Version $inboxVer }
             if (-not $pkg.ok) {
-                Write-Log ('三合一已跳过（' + $pkg.reason + '）；本次按二合一处理') 'warn'
-                $storageMode = 'linked'
+                # 不能静默回落成 linked：跨卷时硬链接必失败；同卷也会把用户想要的旧版换成最新 Stable，
+                # 装完版本更高反而永远回不到三合一。直接中止，让用户自己决定。
+                Write-Log ('三合一取包失败（' + $pkg.reason + '）；本次更新已中止') 'err'
+                if (-not $RunOnce) {
+                    [void](Show-DialogAsk '三合一取包失败' ("无法获取与系统组件同版本（" + $inboxVer + "）的上游包：`r`n`r`n" + $pkg.reason + "`r`n`r`n本次更新已中止，便携 Edge 与系统 WebView2 均未改动。可改选「二合一」或「独立」后重试，或检查网络后重试三合一。") '知道了' '关闭')
+                }
+                return
             } else {
                 Write-Log ('已选择三合一：本次部署 ' + $inboxVer + '（与系统组件同版本）')
                 $target = [pscustomobject]@{ version = $inboxVer; download_url = $pkg.url }
             }
         }
         Write-Log ('存储模式：' + $storageMode)
+    }
+    # 兜底：-ForceInbox 且 inbox 不可用时会跳过取包，$target 可能仍是 $null
+    if (-not $target -or -not $target.download_url) {
+        Write-Log '缺少目标安装包信息，请先点「检查更新」后再试' 'err'
+        return
     }
     Set-Busy $true '更新中…'
     $temp = Join-Path $env:TEMP ('edge-update-' + (Get-Date).ToString('HHmmss'))
@@ -4294,24 +4305,29 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
             # ── 运行时 / 便携 Edge 的存储模式同步（必须在瘦身之前：瘦身会删掉 msedgewebview2.exe 与 zh-TW.pak）──
             try {
                 $relList = Get-RuntimeRelList
+                # 只有真正生效的模式才写进配置 —— 否则下次默认选中一个从未成功的模式
+                $storageOk = $false
                 if ($storageMode -eq 'linked') {
                     $rr = Invoke-RuntimeHardLinkSync -EdgeDir $edgeRoot -Version $new -ProfileRel $relList -FallbackDir (Join-Path $edgeRoot $new)
-                    if ($rr.ok) { Write-Log ('运行时已联动便携 Edge：硬链接 ' + $rr.linked + ' 个、补副本 ' + $rr.fallbackCopied + ' 个') 'ok' }
-                    else { Write-Log ('运行时联动未完成（' + $rr.reason + '）；WebView2 保持原样') 'warn' }
+                    if ($rr.ok) { Write-Log ('运行时已联动便携 Edge：硬链接 ' + $rr.linked + ' 个、补副本 ' + $rr.fallbackCopied + ' 个') 'ok'; $storageOk = $true }
+                    else { Write-Log ('运行时联动未完成（' + $rr.reason + '）；WebView2 保持原样，本次不记录该模式') 'warn' }
                 } elseif ($storageMode -eq 'inbox') {
                     $ri = Invoke-RuntimeInboxAlign -Version $new -ProfileRel $relList
                     if ($ri.ok) { Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok' }
                     else { Write-Log ('运行时三合一未完成（' + $ri.reason + '）；保持现状') 'warn' }
                     $re = Invoke-EdgeInboxAlign -EdgeDir $edgeRoot
                     if ($re.ok) { Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok' }
-                    else {
-                        Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；本次按二合一保留') 'warn'
-                        $storageMode = 'linked'
-                    }
+                    else { Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；本次按二合一保留') 'warn'; $storageMode = 'linked' }
+                    $storageOk = ($ri.ok -and $re.ok)
                 } else {
                     Write-Log '独立模式：不做联动（若原来已是链接/三合一，需手动还原为完整副本）' 'warn'
+                    $storageOk = $true
                 }
-                Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
+                if ($storageOk) {
+                    Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
+                } else {
+                    Write-Log '存储模式未按预期生效：配置保持原值，下次仍按上次成功的模式处理' 'warn'
+                }
             } catch {
                 Write-Log ('存储模式同步异常（不影响使用）：' + $_.Exception.Message) 'warn'
             }
@@ -4359,7 +4375,8 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
             Write-Log ('功能件缺失（不影响启动，对应功能不可用）：' + ($post.Feature -join '、')) 'warn'
         }
         # ---- 上游换便携补丁了吗？只提醒，不阻断 ----
-        $upNext = if ($target.chromeNext) { ([string]$target.chromeNext).TrimStart('v', 'V') } else { '' }
+        # 三合一分支构造的 $target 只有 version/download_url，没有 chromeNext —— 必须按属性存在性判断
+        $upNext = if ($target -and $target.PSObject.Properties['chromeNext'] -and $target.chromeNext) { ([string]$target.chromeNext).TrimStart('v', 'V') } else { '' }
         $vdll = Join-Path $edgeRoot 'version.dll'
         if ($upNext -and (Test-Path -LiteralPath $vdll)) {
             $locNext = ([string](Get-Item -LiteralPath $vdll).VersionInfo.FileVersion).Trim()

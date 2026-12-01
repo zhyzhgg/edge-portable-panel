@@ -93,10 +93,17 @@ function Get-EdgeStorageMode {
     if (-not $verDir) { return 'unknown' }
     $all = @(Get-ChildItem -LiteralPath $verDir -Recurse -File -Force -ErrorAction SilentlyContinue)
     if ($all.Count -eq 0) { return 'unknown' }
-    $links = @($all | Where-Object { $_.LinkType -eq 'SymbolicLink' })
-    if ($links.Count -eq 0) { return 'independent' }
-    if (Test-Path -LiteralPath (Join-Path $verDir '.inbox-link.json')) { return 'inbox' }
-    return 'linked'
+    # 三分支必须分开判：三合一是 SymbolicLink、二合一是 HardLink，混成一类会把二合一误判成独立。
+    $symLinks = @($all | Where-Object { $_.LinkType -eq 'SymbolicLink' })
+    $hardLinks = @($all | Where-Object { $_.LinkType -eq 'HardLink' })
+    if ($symLinks.Count -gt 0) {
+        # 有符号链接：带 marker 才是完整三合一；缺 marker 说明链接来源不明，按 unknown 处理
+        # 不要当成 linked —— 那会让后续按二合一去处理一堆指向别处的软链
+        if (Test-Path -LiteralPath (Join-Path $verDir '.inbox-link.json')) { return 'inbox' }
+        return 'unknown'
+    }
+    if ($hardLinks.Count -gt 0) { return 'linked' }
+    return 'independent'
 }
 
 function Read-InboxMarker {
@@ -340,6 +347,14 @@ function Invoke-RuntimeHardLinkSync {
     if (-not (Test-Path -LiteralPath $srcDir)) { $res.reason = '便携 Edge 版本目录不存在'; return $res }
     if (-not $ProfileRel -or @($ProfileRel).Count -eq 0) { $res.reason = '缺少运行时文件清单'; return $res }
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; $res.needsAdmin = $true; return $res }
+    # 跨卷校验下沉到 core：硬链接不能跨卷。只靠 UI 层拦截不够 —— 从别的入口进来会空跑 29 次失败。
+    try {
+        $srcRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($srcDir))
+        $dstRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($dstDir))
+        if ($srcRoot -and $dstRoot -and ($srcRoot -ne $dstRoot)) {
+            $res.reason = ('硬链接要求同卷（便携包在 ' + $srcRoot + '，运行时在 ' + $dstRoot + '）'); return $res
+        }
+    } catch { }
 
     foreach ($rel0 in $ProfileRel) {
         $rel = $rel0.Replace('<ver>', $Version).Replace('{ver}', $Version)
@@ -377,11 +392,15 @@ function Invoke-RuntimeHardLinkSync {
             Write-Log ('硬链接失败：' + $rel + ' → ' + $_.Exception.Message) 'warn'
         }
     }
+    $regOk = $true
     if (-not $WhatIf -and -not $SkipRegistry -and $res.failed -eq 0) {
-        [void](Set-RuntimeRegistration -Version $Version -Location $AppDir)
+        # 不能 [void] 掉：注册表写失败时系统仍认旧版本，前端报成功会骗人
+        $regOk = [bool](Set-RuntimeRegistration -Version $Version -Location $AppDir)
     }
-    $res.ok = ($res.failed -eq 0)
-    if (-not $res.ok) { $res.reason = ('{0} 个文件失败' -f $res.failed) }
+    $res.ok = ($res.failed -eq 0 -and $regOk)
+    if (-not $res.ok) {
+        $res.reason = $(if (-not $regOk) { '运行时注册表写入失败（系统 WebView2 仍指向旧版本）' } else { ('{0} 个文件失败' -f $res.failed) })
+    }
     return $res
 }
 
@@ -411,14 +430,17 @@ function Invoke-RuntimeInboxAlign {
     # 运行时目录通常还不存在 → -CreateMissing 直接建链（不再写 0 字节占位，-WhatIf 计数也准）
     $r = Set-InboxSymlinks -SrcRoot $info.componentDir -DstRoot $dstDir -RelList $ProfileRel -Version $Version -CreateMissing -WhatIf:$WhatIf
     $res.linked = $r.linked; $res.skipped = $r.skipped; $res.failed = $r.failed
+    $regOk = $true   # 未走注册表分支（-WhatIf / -SkipRegistry / 有文件失败）时保持'无需注册'语义
     if (-not $WhatIf) {
         Write-InboxMarker -VerDir $dstDir -Version $Version -ComponentDir $info.componentDir -Linked $r.linked | Out-Null
-        if (-not $SkipRegistry -and $res.failed -eq 0) {
-            [void](Set-RuntimeRegistration -Version $Version -Location $AppDir)
+        if (-not $SkipRegistry -and $r.failed -eq 0) {
+            $regOk = [bool](Set-RuntimeRegistration -Version $Version -Location $AppDir)
         }
     }
-    $res.ok = ($r.failed -eq 0)
-    if (-not $res.ok) { $res.reason = ('{0} 个文件失败' -f $r.failed) }
+    $res.ok = ($r.failed -eq 0 -and $regOk)
+    if (-not $res.ok) {
+        $res.reason = $(if (-not $regOk) { '运行时注册表写入失败（系统 WebView2 仍指向旧版本）' } else { ('{0} 个文件失败' -f $r.failed) })
+    }
     return $res
 }
 

@@ -444,6 +444,47 @@ if (Want 'inbox') {
     [IO.File]::WriteAllText((Join-Path $fakeEdge '9.9.9.9\msedge.dll'), 'x')
     Assert-Eq 'inbox' '裸文件判为 independent' 'independent' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
 
+    # 二合一：硬链接必须判成 linked。此前只查 SymbolicLink，任何正常二合一都会被误判成 independent
+    $hlSrc = Join-Path $work 'hl-src.dll'
+    [IO.File]::WriteAllText($hlSrc, 'hardlink-content')
+    try {
+        New-Item -ItemType HardLink -Path (Join-Path $fakeEdge '9.9.9.9\hardlinked.dll') -Target $hlSrc -ErrorAction Stop | Out-Null
+        Assert-Eq 'inbox' '硬链接判为 linked（回归：曾误判 independent）' 'linked' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
+    } catch {
+        Assert-True 'inbox' '硬链接建不了（环境限制，跳过该用例）' $true
+    }
+
+    # 三合一：符号链接 + marker = inbox；符号链接缺 marker = unknown（不能当 linked）
+    $slSrc = Join-Path $work 'sl-src.dll'
+    [IO.File]::WriteAllText($slSrc, 'symlink-content')
+    try {
+        New-Item -ItemType SymbolicLink -Path (Join-Path $fakeEdge '9.9.9.9\symlinked.dll') -Target $slSrc -ErrorAction Stop | Out-Null
+        Assert-Eq 'inbox' '符号链接缺 marker 判为 unknown（不误判 linked）' 'unknown' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
+        [IO.File]::WriteAllText((Join-Path $fakeEdge '9.9.9.9\.inbox-link.json'), '{}')
+        Assert-Eq 'inbox' '符号链接带 marker 判为 inbox' 'inbox' (Get-EdgeStorageMode -EdgeDir $fakeEdge)
+    } catch {
+        Assert-True 'inbox' '符号链接建不了（需管理员/开发者模式，跳过该用例）' $true
+    }
+
+    # -ForceInbox 时空引用：源码必须写成 `$target -and $target.version ...`
+    $epSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\EdgePanel.ps1'))
+    Assert-True 'inbox' 'Invoke-UpdateNow 的版本判空保护在位' ($epSrc -match '\$target -and \$target\.version -eq \$local')
+    Assert-True 'inbox' 'Invoke-Realign 不再重定向未消费的输出' ($epSrc -match '\$psi\.RedirectStandardOutput = \$false')
+
+    # Invoke-RuntimeInboxAlign -WhatIf 必须返回 ok。
+    # 回归点：$regOk 若未初始化为 $true，-WhatIf 分支不写注册表 → $regOk 保持未定义/$null
+    # → $res.ok = ($r.failed -eq 0 -and $regOk) 变成 $false，-WhatIf 误报失败。
+    $inboxInfo = Get-InboxInfo
+    if ($inboxInfo.complete) {
+        $ia = Invoke-RuntimeInboxAlign -Version $inboxInfo.version -ProfileRel @('msedge.dll') -WhatIf
+        Assert-True 'inbox' 'InboxAlign -WhatIf 返回 ok（$regOk 初始化回归）' ($ia.ok -eq $true) ([string]$ia.reason)
+    } else {
+        Assert-True 'inbox' 'InboxAlign -WhatIf（本机无可用 inbox，跳过）' $true
+    }
+    # 源码级兜底：两个函数都必须有 $regOk = $true 初始化
+    $inboxSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\inbox.ps1'))
+    Assert-Eq 'inbox' '$regOk 初始化出现 2 次（HardLinkSync + InboxAlign）' 2 ([regex]::Matches($inboxSrc, '\$regOk = \$true')).Count
+
     # 存储模式配置：非法值回落 linked
     Save-StorageCfg @{ mode = 'bogus'; inboxVersion = '' }
     Assert-Eq 'inbox' '非法模式回落 linked' 'linked' (Get-StorageCfg).mode
