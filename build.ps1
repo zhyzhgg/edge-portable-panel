@@ -38,23 +38,25 @@ if (-not $Csc -or -not (Test-Path -LiteralPath $Csc)) { throw "找不到 .NET Fr
 if (-not (Test-Path -LiteralPath $hostCs)) { throw "找不到 Host.cs：$hostCs" }
 
 # ---- 需要内嵌的资源清单 ----
+# core\ 与 ui\ 下的 *.ps1 一律**按目录自动枚举**：手工表在 2026-11-30 漏登记过 core\inbox.ps1，
+# 打出来的 EXE 解包后缺文件、启动即 dot-source 失败、退出码 1（回归 101 项全线红）。
+# 其余（入口脚本 / 数据文件 / 打包器）仍显式列出，避免把临时文件误打进包。
 $resources = [ordered]@{
     'EdgePanel.ps1'                        = 'app/EdgePanel.ps1'
-    'core\log.ps1'                         = 'app/core/log.ps1'
-    'core\paths.ps1'                       = 'app/core/paths.ps1'
-    'core\system.ps1'                      = 'app/core/system.ps1'
-    'core\pkg.ps1'                         = 'app/core/pkg.ps1'
-    'core\status.ps1'                      = 'app/core/status.ps1'
-    'core\inbox.ps1'                         = 'app/core/inbox.ps1'
-    'ui\log-view.ps1'                      = 'app/ui/log-view.ps1'
     '_Common.ps1'                          = 'app/_Common.ps1'
     'EdgeTune.ps1'                         = 'app/EdgeTune.ps1'
     'Clean-EdgeCaches.ps1'                 = 'app/Clean-EdgeCaches.ps1'
-    'zh-debloater\run-zh.ps1'              = 'app/zh-debloater/run-zh.ps1'
-    'zh-debloater\translate.ps1'           = 'app/zh-debloater/translate.ps1'
-    'zh-debloater\zh-CN.json'              = 'app/zh-debloater/zh-CN.json'
-    'zh-debloater\policy-hints.json'       = 'app/zh-debloater/policy-hints.json'
     'EdgePolicyBaseline.json'              = 'app/EdgePolicyBaseline.json'
+}
+foreach ($sub in @('core', 'ui')) {
+    $subDir = Join-Path $src $sub
+    if (-not (Test-Path -LiteralPath $subDir)) { throw "缺少目录：$subDir" }
+    $mods = @(Get-ChildItem -LiteralPath $subDir -Filter '*.ps1' -File | Sort-Object Name)
+    if ($mods.Count -eq 0) { throw "目录里没有任何 .ps1：$subDir" }
+    foreach ($m in $mods) { $resources[($sub + '\' + $m.Name)] = ('app/' + $sub + '/' + $m.Name) }
+}
+foreach ($name in @('run-zh.ps1', 'translate.ps1', 'zh-CN.json', 'policy-hints.json')) {
+    $resources['zh-debloater\' + $name] = 'app/zh-debloater/' + $name
 }
 
 # 内置 7za.exe（7-Zip Extra 包内 x86 版，public domain）：7z 与 zip/ZipCrypto 都由它一个搞定，不再需要 7zr
@@ -93,6 +95,20 @@ foreach ($rel in $resources.Keys) {
     }
 }
 Write-Host '预检通过：全部 .ps1 均为 UTF-8 BOM 且语法无误' -ForegroundColor DarkGray
+
+# ---- 预检：core\ / ui\ 下每个模块都必须被 EdgePanel.ps1 dot-source ----
+# 资源清单改成自动枚举之后，漏掉的不再是「打进包里缺文件」，而是「打进去了却从不加载」——
+# 同样是静默失效，而且更难发现（解包目录里文件齐全，功能就是不生效）。这里把它变成构建期硬错误。
+$entryText = [System.IO.File]::ReadAllText((Join-Path $src 'EdgePanel.ps1'), [System.Text.Encoding]::UTF8)
+$moduleRels = @($resources.Keys | Where-Object { $_ -like 'core\*' -or $_ -like 'ui\*' })
+$missingDotSource = @(foreach ($rel in $moduleRels) {
+    if ($entryText -notmatch [regex]::Escape($rel)) { $rel }
+})
+if ($missingDotSource.Count -gt 0) {
+    throw ('这些模块没有被 EdgePanel.ps1 dot-source：' + ($missingDotSource -join '、') +
+           "`n  在 EdgePanel.ps1 的 dot-source 区块补一行：. (Join-Path `$scriptsDir 'core\<文件名>')")
+}
+Write-Host ('dot-source 完整性通过：core\ui 共 ' + $moduleRels.Count + ' 个模块均已加载') -ForegroundColor DarkGray
 # ---- 预检：运行时 29 文件清单必须与 webview2-lite 的 lite.json 一致 ----
 # 两份清单手工维护（面板自包含，不引用对方仓库），已经漂移过一次；构建期硬校验，避免再次出错。
 try {

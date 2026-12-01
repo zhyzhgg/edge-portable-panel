@@ -32,6 +32,7 @@ function Add-R([string]$g, [string]$name, [bool]$ok, [string]$detail = '') {
         -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
 }
 function Assert-True([string]$g, [string]$n, $cond, [string]$d = '') { Add-R $g $n ([bool]$cond) $d }
+function Assert-NoPath([string]$g, [string]$n, [string]$path) { Add-R $g $n (-not (Test-Path -LiteralPath $path)) $path }
 function Assert-Eq([string]$g, [string]$n, $expect, $actual) {
     Add-R $g $n ("$expect" -eq "$actual") ('期望 ' + $expect + '，实际 ' + $actual)
 }
@@ -492,6 +493,143 @@ if (Want 'inbox') {
     $cfgBack = Get-StorageCfg
     Assert-Eq 'inbox' '配置往返：mode' 'inbox' $cfgBack.mode
     Assert-Eq 'inbox' '配置往返：inboxVersion' '1.2.3.4' $cfgBack.inboxVersion
+}
+
+# =====================================================================
+# 组 storage —— 存储模式：快速判定 / 断链复原 / 旧版本清理 / 防重装（2026-12-01 新增）
+# =====================================================================
+if (Want 'storage') {
+    Write-Host ''
+    Write-Host '--- 组 storage ---' -ForegroundColor DarkCyan
+
+    # --- 1) Get-StorageModeQuick：与 Get-EdgeStorageMode 同结论，但不递归遍历 ---
+    $q1 = Join-Path $work 'quick-edge'
+    New-Item -ItemType Directory -Force -Path (Join-Path $q1 '9.9.9.9') | Out-Null
+    Assert-Eq 'storage' '空版本目录 → unknown' 'unknown' (Get-StorageModeQuick -EdgeDir $q1)
+    [IO.File]::WriteAllText((Join-Path $q1 '9.9.9.9\msedge.dll'), 'x')
+    Assert-Eq 'storage' '普通文件 → independent' 'independent' (Get-StorageModeQuick -EdgeDir $q1)
+    $hlSrc2 = Join-Path $work 'quick-hl.dll'
+    [IO.File]::WriteAllText($hlSrc2, 'hl')
+    New-Item -ItemType HardLink -Path (Join-Path $q1 '9.9.9.9\resources.pak') -Target $hlSrc2 -ErrorAction Stop | Out-Null
+    Assert-Eq 'storage' '硬链接 → linked（与全量判定同口径）' 'linked' (Get-StorageModeQuick -EdgeDir $q1)
+    # marker 只对"有符号链接"的目录生效（与 Get-EdgeStorageMode 一致）：这里没有符号链接，仍应判 linked
+    [IO.File]::WriteAllText((Join-Path $q1 '9.9.9.9\.inbox-link.json'), '{}')
+    Assert-Eq 'storage' '无符号链接时 marker 不改变判定（同全量版）' 'linked' (Get-StorageModeQuick -EdgeDir $q1)
+    Assert-Eq 'storage' '全量判定同结论' 'linked' (Get-EdgeStorageMode -EdgeDir $q1)
+    Remove-Item -LiteralPath (Join-Path $q1 '9.9.9.9\.inbox-link.json') -Force
+    Assert-Eq 'storage' '模式中文名：linked' '二合一' (Get-StorageModeLabel 'linked')
+    Assert-Eq 'storage' '模式中文名：inbox' '三合一' (Get-StorageModeLabel 'inbox')
+    Assert-Eq 'storage' '模式中文名：未知值也有兜底' '未知' (Get-StorageModeLabel 'whatever')
+
+    # --- 2) Invoke-StorageDetach：硬链接必须换回真实副本，内容不变、marker 被清 ---
+    $detDir = Join-Path $work 'detach'
+    New-Item -ItemType Directory -Force -Path $detDir | Out-Null
+    $srcA = Join-Path $work 'detach-src-a.bin'
+    [IO.File]::WriteAllText($srcA, ('A' * 512))
+    New-Item -ItemType HardLink -Path (Join-Path $detDir 'a.dll') -Target $srcA -ErrorAction Stop | Out-Null
+    [IO.File]::WriteAllText((Join-Path $detDir 'plain.dll'), 'plain')
+    [IO.File]::WriteAllText((Join-Path $detDir '.inbox-link.json'), '{}')
+    $dr = Invoke-StorageDetach -Dir $detDir -DropMarker
+    Assert-True 'storage' '断链复原返回 ok' ($dr.ok -eq $true) ([string]$dr.reason)
+    Assert-Eq 'storage' '断链复原处理了 1 个链接' 1 $dr.materialized
+    Assert-True 'storage' '复原后不再是硬链接' ((Get-Item -LiteralPath (Join-Path $detDir 'a.dll')).LinkType -ne 'HardLink') ([string](Get-Item -LiteralPath (Join-Path $detDir 'a.dll')).LinkType)
+    Assert-Eq 'storage' '复原后内容不变' ('A' * 512) ([IO.File]::ReadAllText((Join-Path $detDir 'a.dll')))
+    Assert-True 'storage' '普通文件不受影响' (Test-Path -LiteralPath (Join-Path $detDir 'plain.dll'))
+    Assert-NoPath 'storage' 'marker 已清' (Join-Path $detDir '.inbox-link.json')
+    [IO.File]::WriteAllText($srcA, 'changed')
+    Assert-Eq 'storage' '断链后与源文件已分离（改源不影响副本）' ('A' * 512) ([IO.File]::ReadAllText((Join-Path $detDir 'a.dll')))
+
+    # --- 3) Get-RuntimeVersionDirs / Remove-OldRuntimeVersions：假运行时目录 ---
+    $appDir = Join-Path $work 'rt-app'
+    foreach ($v in @('111.0.0.1', '222.0.0.2', '333.0.0.3')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $appDir $v) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $appDir ($v + '\msedge.dll')), ('x' * 1024))
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $appDir 'not-a-version') | Out-Null
+    $dirs = @(Get-RuntimeVersionDirs -AppDir $appDir)
+    Assert-Eq 'storage' '只认 x.x.x.x 版本目录' 3 @($dirs).Count
+    Assert-Eq 'storage' '版本目录按版本升序' '111.0.0.1' $dirs[0].Name
+    Assert-Eq 'storage' '-WhatIf 不删任何东西（removed 计数=2）' 2 (Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf).removed
+    Assert-True 'storage' '-WhatIf 之后目录都还在' (@(Get-RuntimeVersionDirs -AppDir $appDir).Count -eq 3)
+    # 非管理员：不给 -WhatIf 时必须明确拒绝，而不是静默空跑
+    if (-not (Test-PanelAdmin)) {
+        $rNo = Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2'
+        Assert-True 'storage' '非管理员明确拒绝（给出原因）' (($rNo.ok -eq $false) -and ($rNo.reason -match '管理员')) ([string]$rNo.reason)
+    } else {
+        Assert-True 'storage' '本进程是管理员，跳过"非管理员拒绝"用例' $true
+    }
+
+    # --- 4) 防重装：-WhatIf 只列计划，不改服务/任务 ---
+    $blk = Set-EdgeUpdateBlocked -WhatIf
+    Assert-True 'storage' '防重装 -WhatIf 不报错' ($null -ne $blk)
+    Assert-True 'storage' '防重装 -WhatIf 有明确结论（处理了谁 / 为什么没有）' (($blk.ok) -or ([string]$blk.reason)) ("tasks=" + (@($blk.tasks) -join ',') + " services=" + (@($blk.services) -join ',') + " reason=" + $blk.reason)
+
+    # --- 5) WebView2 宿主枚举：只要不抛异常即可（结果取决于本机正在跑什么） ---
+    $hosts = @(Get-WebView2Hosts)
+    Assert-True 'storage' 'Get-WebView2Hosts 返回数组' ($hosts -is [array])
+
+    # --- 6) 无效包根记录：静默清掉，不返回失效路径 ---
+    $goneRoot = Join-Path $work 'gone-pkg'
+    New-Item -ItemType Directory -Force -Path $goneRoot | Out-Null
+    Save-LastPkgRoot $goneRoot
+    Remove-Item -LiteralPath $goneRoot -Recurse -Force
+    Assert-Eq 'storage' '失效记录返回空串' '' (Get-ValidLastSavedPkgRoot)
+    Assert-NoPath 'storage' '失效记录文件已被清掉' (Get-LastPkgFile)
+}
+
+# =====================================================================
+# 组 ratelimit —— 403/429 提示：primary 与 secondary 必须分开说（待办 #4）
+# =====================================================================
+if (Want 'ratelimit') {
+    Write-Host ''
+    Write-Host '--- 组 ratelimit ---' -ForegroundColor DarkCyan
+    function New-FakeResp([hashtable]$map) {
+        $h = New-Object psobject
+        $h | Add-Member -MemberType NoteProperty -Name Map -Value $map
+        $h | Add-Member -MemberType ScriptMethod -Name GetValues -Value {
+            param($name)
+            if (-not $this.Map.ContainsKey($name)) { throw ('header not found: ' + $name) }
+            return @([string]$this.Map[$name])
+        }
+        $r = New-Object psobject
+        $r | Add-Member -MemberType NoteProperty -Name Headers -Value $h
+        return $r
+    }
+    $tPrimary = Get-GitHubRateLimitHint -Response (New-FakeResp @{ 'X-RateLimit-Remaining' = '0'; 'X-RateLimit-Reset' = '1795492437'; 'Retry-After' = '120' })
+    Assert-True 'ratelimit' 'primary 说明"配额用完"' ($tPrimary -match '60 次已用完') $tPrimary
+    Assert-True 'ratelimit' 'primary 也带 Retry-After 秒数' ($tPrimary -match '120 秒后') $tPrimary
+    $tSecondary = Get-GitHubRateLimitHint -Response (New-FakeResp @{ 'X-RateLimit-Remaining' = '47'; 'X-RateLimit-Reset' = '1795492437'; 'Retry-After' = '120' })
+    Assert-True 'ratelimit' 'secondary 明确说"不是配额用完"' (($tSecondary -match 'secondary') -and ($tSecondary -match '不是匿名配额用完')) $tSecondary
+    Assert-True 'ratelimit' 'secondary 报出剩余次数' ($tSecondary -match '剩余 47') $tSecondary
+    Assert-True 'ratelimit' 'secondary 不再冒充"约 HH:mm 重置"' ($tSecondary -notmatch '重置') $tSecondary
+    $tDate = Get-GitHubRateLimitHint -Response (New-FakeResp @{ 'X-RateLimit-Remaining' = '51'; 'Retry-After' = ((Get-Date).AddSeconds(90).ToUniversalTime().ToString('r')) })
+    Assert-True 'ratelimit' 'Retry-After 是 HTTP 日期也能解析出秒数' ($tDate -match '约 \d+ 秒后') $tDate
+    $tNone = Get-GitHubRateLimitHint -Response (New-FakeResp @{})
+    Assert-True 'ratelimit' '一个头都没有时也给可读提示（不抛异常）' ($tNone -match '限流') $tNone
+}
+
+# =====================================================================
+# 组 wire —— 源码级契约（待办落地后的"接线"有没有被后续改动剪断）
+# =====================================================================
+if (Want 'wire') {
+    Write-Host ''
+    Write-Host '--- 组 wire ---' -ForegroundColor DarkCyan
+    $epSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\EdgePanel.ps1'))
+    $ibSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\inbox.ps1'))
+    $bldSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\build.ps1'))
+    $pkSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\pkg.ps1'))
+
+    Assert-True 'wire' '#11 存储模式独立入口已接线（lnkStorage）' ($epSrc -match 'lnkStorage')
+    Assert-True 'wire' '#11 版本线跟随模式（Apply-CheckResult 走 inbox 线）' ($epSrc -match 'modeNow -eq ''inbox''')
+    Assert-True 'wire' '#11 切换弹窗存在' ($epSrc -match 'function Show-StorageModeDialog')
+    Assert-True 'wire' '#10 同版本三合一短路在位' ($epSrc -match '已是同版本三合一')
+    Assert-True 'wire' '#5 先建后删的清理对话框已接线' ($epSrc -match 'Show-RuntimeCleanupDialog -KeepVersion')
+    Assert-True 'wire' '#6 系统组件回退分支在位' ($epSrc -match '禁止降级.*改用二合一|系统组件已回退')
+    Assert-True 'wire' '#7 留底回滚用 .wv2bak' ($ibSrc -match '\.wv2bak')
+    Assert-True 'wire' '#4 Retry-After 已进提示链' (($ibSrc -match 'Retry-After') -and ($epSrc.Length -gt 0))
+    Assert-True 'wire' '#3 资源清单按目录自动枚举' ($bldSrc -match "foreach \(\`$sub in @\('core', 'ui'\)\)")
+    Assert-True 'wire' '#3 构建期校验 dot-source 完整性' ($bldSrc -match 'dot-source 完整性通过')
+    Assert-True 'wire' '#1 失效包根记录有专用读取函数' ($pkSrc -match 'function Get-ValidLastSavedPkgRoot')
 }
 
 # ---------------- 收尾 ----------------

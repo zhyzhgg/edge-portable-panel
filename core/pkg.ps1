@@ -186,6 +186,24 @@ function Save-LastPkgRoot([string]$dir) {
     try { [System.IO.File]::WriteAllText((Get-LastPkgFile), $dir.TrimEnd('\'), (New-Object System.Text.UTF8Encoding($false))) } catch { Write-Log ('记住上次目录失败（不影响本次使用）：' + $_.Exception.Message) 'warn' }
 }
 
+function Get-ValidLastSavedPkgRoot {
+    <#  读「上次的包根」，但先验一遍还在不在：
+        · 面板放在包根里运行时压根不读这个文件（Find-PackageRoot 按 EXE 位置就命中），
+          所以它只在「面板被复制到别处运行」时才起作用 —— 也正是最容易留下陈旧路径的场景。
+        · 包被整体搬走后记录仍指着旧路径：旧实现照读，然后回落进扫描流程，多绕一步且提示含失效路径。
+          这里直接静默清掉，调用方当成「没有记录」。 #>
+    $saved = Get-LastSavedPkgRoot
+    if (-not $saved) { return '' }
+    if (Test-PortableEdgeDir $saved) { return $saved }
+    try {
+        Remove-Item -LiteralPath (Get-LastPkgFile) -Force -ErrorAction Stop
+        Write-Log ('上次的便携目录已失效（' + $saved + '），已清掉这条记录')
+    } catch {
+        Write-Log ('清掉失效的包根记录失败（不影响本次使用）：' + $_.Exception.Message) 'warn'
+    }
+    return ''
+}
+
 
 # ---------------- 包级数据定义（Test-SafeDeployDir / Test-EssentialSet 依赖） ----------------
 # 面板 EXE 的合法文件名（用户可能改名成 EdgePanel.exe）：Test-SafeDeployDir 用它放行自身

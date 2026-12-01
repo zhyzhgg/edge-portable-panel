@@ -26,6 +26,13 @@ function Get-InboxRoot {
     return (Join-Path $env:SystemRoot 'System32\Microsoft-Edge-WebView')
 }
 
+function Get-RuntimeAppDir {
+    <# 系统 WebView2 运行时根目录（二合一硬链接 / 三合一符号链接都落在这里）。
+       EP_RUNTIME_APPDIR 仅供自测注入 —— 单元测试不可能真去写 Program Files。 #>
+    if ($env:EP_RUNTIME_APPDIR) { return $env:EP_RUNTIME_APPDIR }
+    return (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application')
+}
+
 function Get-InboxVersion {
     param([string]$InboxRoot)
     if (-not $InboxRoot) { $InboxRoot = Get-InboxRoot }
@@ -86,6 +93,49 @@ function Get-InboxInfo {
     return $r
 }
 
+function Get-StorageModeQuick {
+    <#
+      .SYNOPSIS
+        轻量版模式判定（给界面每轮刷新用）：不递归遍历版本目录，只看几个标志。
+      .DESCRIPTION
+        Get-EdgeStorageMode 会递归枚举版本目录（500+ 文件）确认"有没有链接"，用在后台刷新里能接受，
+        但界面每次重绘都跑就太贵。这里只看三个代表文件（msedge.dll / resources.pak / icudtl.dat，
+        都在 29 文件清单里），判定顺序与全量版一致：
+          · 任一文件是 SymbolicLink + 有 .inbox-link.json → inbox（三合一）
+          · 任一文件是 SymbolicLink 但没有 marker         → unknown（链接来源不明）
+          · 没有符号链接但有 HardLink                     → linked（二合一）
+          · 全是普通文件                                 → independent
+    #>
+    param([Parameter(Mandatory)][string]$EdgeDir)
+    $verDir = Resolve-VersionDir $EdgeDir -AllowIncomplete
+    if (-not $verDir) { return 'unknown' }
+    $hasMarker = Test-Path -LiteralPath (Join-Path $verDir '.inbox-link.json')
+    $sawHard = $false
+    $sawPlain = $false
+    # 只看几个代表文件（都在 29 文件清单里），但判定顺序与全量版一致：
+    # 符号链接存在才算三合一（marker 只是"链接来源已确认"的凭据），硬链接算二合一，其余算独立。
+    foreach ($n in @('msedge.dll', 'resources.pak', 'icudtl.dat')) {
+        $p = Join-Path $verDir $n
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if (-not $i) { continue }
+        if ($i.LinkType -eq 'SymbolicLink') { return $(if ($hasMarker) { 'inbox' } else { 'unknown' }) }
+        if ($i.LinkType -eq 'HardLink') { $sawHard = $true } else { $sawPlain = $true }
+    }
+    if ($sawHard) { return 'linked' }
+    if ($sawPlain) { return 'independent' }
+    return 'unknown'
+}
+
+function Get-StorageModeLabel([string]$Mode) {
+    switch ($Mode) {
+        'independent' { return '独立' }
+        'linked'      { return '二合一' }
+        'inbox'       { return '三合一' }
+        default       { return '未知' }
+    }
+}
+
 function Get-EdgeStorageMode {
     <# independent（只有自己的文件） / linked（部分文件是链接） / inbox（三合一） / unknown #>
     param([Parameter(Mandatory)][string]$EdgeDir)
@@ -134,8 +184,9 @@ function Set-InboxSymlinks {
       .SYNOPSIS
         把 $RelList 里的文件在 $DstRoot 下换成指向 $SrcRoot 的符号链接（安全版：先建临时名，成功后替换）。
       .DESCRIPTION
-        逐个文件：建 `<name>.wv2tmp` 链接 → 删原文件 → 临时名改名为原名。
-        中途失败（权限/杀软拦截）时原名仍是**完整真实文件**，不会留下残缺目录。
+        逐个文件：建 `<name>.wv2tmp` 链接 → 原名改名为 `<name>.wv2bak` 留底 → 临时名改名为原名 →
+        成功后删掉留底。中途失败（权限/杀软拦截）时把 `.wv2bak` 改回原名，**原文件保持完整真实文件**
+        （2026-12-01 起：先把原名改名留底再替换，而不是先删再改名，失败路径也能真的还原）。
         只处理已存在的目标文件（不新建本不该有的文件）。绝不 takeown / icacls / 改属性。
       .OUTPUTS
         linked / skipped / failed / failedItems
@@ -166,19 +217,45 @@ function Set-InboxSymlinks {
         }
         if ($WhatIf) { $res.linked++; continue }
         $tmp = $dst + '.wv2tmp'
+        $bak = $dst + '.wv2bak'
+        $bakMade = $false
         try {
             $dirT = Split-Path -Parent $dst
             if ($dirT -and -not (Test-Path -LiteralPath $dirT)) { New-Item -ItemType Directory -Force -Path $dirT | Out-Null }
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop }
             New-Item -ItemType SymbolicLink -Path $tmp -Target $src -ErrorAction Stop | Out-Null
-            if ($exists) { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }   # 只 unlink，不动目标
+            if ($exists) {
+                # 原文件先改名留底，而不是直接删：删掉之后若改名/Move 失败，catch 里就只剩下
+                # 「日志说原文件没变、事实上已经没了」。留底让失败路径真的能还原。
+                if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction Stop }   # 上次中断的残留
+                Rename-Item -LiteralPath $dst -NewName (Split-Path -Leaf $bak) -ErrorAction Stop
+                $bakMade = $true
+            }
             Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop
             $res.linked++
+            if ($bakMade) {
+                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                $bakMade = $false
+            }
         } catch {
             $res.failed++
             [void]$fails.Add($rel + ' → ' + $_.Exception.Message)
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-            Write-Log ('替换链接失败：' + $rel + '（原文件保持不变）') 'warn'
+            $restored = $false
+            if ($bakMade -and (Test-Path -LiteralPath $bak)) {
+                try {
+                    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }
+                    Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction Stop
+                    $restored = $true
+                } catch {
+                    Write-Log ('回滚失败，原文件暂存在 ' + $bak + '：' + $_.Exception.Message) 'err'
+                }
+            }
+            if ($bakMade -and -not $restored) {
+                Write-Log ('替换链接失败：' + $rel + '（原文件暂存在 ' + (Split-Path -Leaf $bak) + '）') 'warn'
+            } else {
+                Write-Log ('替换链接失败：' + $rel + '（原文件保持不变）') 'warn'
+            }
         }
     }
     $res.failedItems = @($fails)
@@ -287,7 +364,7 @@ function Set-RuntimeRegistration {
         [string]$Location,
         [switch]$WhatIf
     )
-    if (-not $Location) { $Location = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application' }
+    if (-not $Location) { $Location = Get-RuntimeAppDir }
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { return $false }
     if ($WhatIf) { return $true }
     $client = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -340,7 +417,7 @@ function Invoke-RuntimeHardLinkSync {
         ok = $false; reason = ''; linked = 0; skipped = 0; failed = 0
         alreadyLinked = 0; missingSource = 0; fallbackCopied = 0; needsAdmin = $false; verDir = ''
     }
-    if (-not $AppDir) { $AppDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application' }
+    if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
     $srcDir = Join-Path $EdgeDir $Version
     $dstDir = Join-Path $AppDir $Version
     $res.verDir = $dstDir
@@ -415,7 +492,7 @@ function Invoke-RuntimeInboxAlign {
         [switch]$WhatIf
     )
     $res = [pscustomobject]@{ ok = $false; reason = ''; linked = 0; skipped = 0; failed = 0; needsAdmin = $false; verDir = '' }
-    if (-not $AppDir) { $AppDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application' }
+    if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
     $dstDir = Join-Path $AppDir $Version
     $res.verDir = $dstDir
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; $res.needsAdmin = $true; return $res }
@@ -442,6 +519,55 @@ function Invoke-RuntimeInboxAlign {
         $res.reason = $(if (-not $regOk) { '运行时注册表写入失败（系统 WebView2 仍指向旧版本）' } else { ('{0} 个文件失败' -f $r.failed) })
     }
     return $res
+}
+
+function Get-GitHubRateLimitHint {
+    <#
+      .SYNOPSIS
+        把 403/429 的响应头翻译成用户能照做的提示（区分两种限流，别把 secondary 说成配额用完）。
+      .DESCRIPTION
+        GitHub 的 403/429 有两种来源，等待时间藏在不同的头里：
+          · primary   —— 匿名配额（每小时 60 次 / 按 IP）真的用完：X-RateLimit-Remaining = 0，重置时刻在 X-RateLimit-Reset。
+          · secondary —— 短时突发限流：Remaining 往往还 > 0，真正的等待秒数在 Retry-After（秒数或 HTTP 日期）。
+        原实现只读 X-RateLimit-*，secondary 场景下会提示「剩余 47，约 14:05 重置」，
+        既指错了等待时长，也让用户以为配额用光了。这里优先读 Retry-After。
+    #>
+    param([Parameter(Mandatory)]$Response)
+    $remain = ''
+    $resetAt = ''
+    $retryAfter = ''
+    try { $remain = [string]($Response.Headers.GetValues('X-RateLimit-Remaining') | Select-Object -First 1) } catch { $remain = '' }
+    try {
+        $rU = $Response.Headers.GetValues('X-RateLimit-Reset') | Select-Object -First 1
+        if ($rU) { $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$rU).LocalDateTime.ToString('HH:mm') }
+    } catch { $resetAt = '' }
+    try {
+        $ra = [string]($Response.Headers.GetValues('Retry-After') | Select-Object -First 1)
+        $sec = 0
+        if ($ra -and [int]::TryParse($ra, [ref]$sec)) {
+            $retryAfter = ('约 ' + $sec + ' 秒后')
+        } elseif ($ra) {
+            $dt = [datetime]::MinValue
+            if ([datetime]::TryParse($ra, [ref]$dt)) {
+                $wait = [int][math]::Max(0, ($dt - [datetime]::Now).TotalSeconds)
+                $retryAfter = ('约 ' + $wait + ' 秒后（' + $dt.ToString('HH:mm:ss') + '）')
+            }
+        }
+    } catch { $retryAfter = '' }
+
+    $remainNum = -1
+    if ($remain) { try { $remainNum = [int]$remain } catch { $remainNum = -1 } }
+    $tail = '可稍后重试，或改用二合一/独立模式'
+    if ($remainNum -eq 0) {
+        return ('GitHub API 限流（匿名每小时 60 次已用完；剩余 0，约 ' + $(if ($resetAt) { $resetAt } else { '1 小时内' }) + ' 重置' +
+                $(if ($retryAfter) { '，' + $retryAfter + '可再试' } else { '' }) + '）。' + $tail)
+    }
+    if ($retryAfter) {
+        return ('GitHub API 临时限流（secondary：短时请求过多，不是匿名配额用完；剩余 ' +
+                $(if ($remain) { $remain } else { '未知' }) + '，' + $retryAfter + '可再试）。' + $tail)
+    }
+    return ('GitHub API 限流（剩余 ' + $(if ($remain) { $remain } else { '未知' }) + '，约 ' +
+            $(if ($resetAt) { $resetAt } else { '稍后' }) + ' 重置）。' + $tail)
 }
 
 function Resolve-EdgePackageByVersion {
@@ -473,14 +599,7 @@ function Resolve-EdgePackageByVersion {
                 if (-not $resp.IsSuccessStatusCode) {
                     $code = [int]$resp.StatusCode
                     if ($code -eq 403 -or $code -eq 429) {
-                        $remain = ''; $resetAt = ''
-                        try { $remain = [string]($resp.Headers.GetValues('X-RateLimit-Remaining') | Select-Object -First 1) } catch { }
-                        try {
-                            $rU = $resp.Headers.GetValues('X-RateLimit-Reset') | Select-Object -First 1
-                            if ($rU) { $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$rU).LocalDateTime.ToString('HH:mm') }
-                        } catch { }
-                        $res.reason = ('GitHub API 限流（匿名每小时 60 次；剩余 ' + $(if($remain){$remain}else{'未知'}) +
-                                       '，约 ' + $(if($resetAt){$resetAt}else{'稍后'}) + ' 重置）。可稍后重试，或改用二合一/独立模式')
+                        $res.reason = Get-GitHubRateLimitHint -Response $resp
                     } else {
                         $res.reason = ('查询上游失败：HTTP ' + $code + ' ' + $resp.ReasonPhrase)
                     }
@@ -511,6 +630,204 @@ function Resolve-EdgePackageByVersion {
     } finally {
         try { $hc.Dispose() } catch { }
     }
+    return $res
+}
+
+function Get-RuntimeVersionDirs {
+    <# 列出系统 WebView2 运行时目录下的各版本子目录：体积、文件数、是否本面板建的三合一链接目录 #>
+    param([string]$AppDir)
+    if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
+    if (-not (Test-Path -LiteralPath $AppDir)) { return @() }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($d in @(Get-ChildItem -LiteralPath $AppDir -Directory -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' })) {
+        $files = @(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+        $mb = 0.0
+        if ($files.Count -gt 0) { $mb = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1) }
+        [void]$out.Add([pscustomobject]@{
+            Name      = $d.Name
+            Path      = $d.FullName
+            SizeMB    = $mb
+            FileCount = $files.Count
+            Linked    = (Test-Path -LiteralPath (Join-Path $d.FullName '.inbox-link.json'))
+        })
+    }
+    return @($out | Sort-Object { [version]$_.Name })
+}
+
+function Get-WebView2Hosts {
+    <# 正在使用系统 WebView2 的宿主程序名（msedgewebview2.exe 的父进程）：
+       清理运行时目录前要提示用户"先关掉谁"，而不是替他强杀。 #>
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue)
+    } catch {
+        Write-Log ('枚举 WebView2 进程失败：' + $_.Exception.Message) 'warn'
+        return @()
+    }
+    if ($procs.Count -eq 0) { return @() }
+    $names = New-Object System.Collections.ArrayList
+    $parentNames = @{}
+    foreach ($pr in $procs) {
+        $ppid = [int]$pr.ParentProcessId
+        if ($ppid -le 0 -or $parentNames.ContainsKey($ppid)) { continue }
+        $nm = ''
+        try {
+            $pp = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ppid) -ErrorAction Stop
+            if ($pp) { $nm = [string]$pp.Name }
+        } catch {
+            Write-Log ('读取宿主进程名失败（PID ' + $ppid + '）：' + $_.Exception.Message) 'warn'
+        }
+        $parentNames[$ppid] = $(if ($nm) { $nm } else { '未知宿主' })
+    }
+    foreach ($pr in $procs) {
+        $nm = $parentNames[[int]$pr.ParentProcessId]
+        if (-not $nm) { $nm = '未知宿主' }
+        if (-not ($names -contains $nm)) { [void]$names.Add($nm) }
+    }
+    return @($names | Sort-Object)
+}
+
+function Remove-OldRuntimeVersions {
+    <#
+      .SYNOPSIS
+        三合一「先建后删」里的那一步「删」：保留 KeepVersion，其余版本目录整目录删除。
+      .DESCRIPTION
+        只有在新目录已经建好、注册表 pv 已指向它之后才该调用 —— 删旧版是真正腾出约 500 MB 的动作，
+        顺序反了会把唯一可用的运行时删掉。删不掉（文件被占用）不抛异常，返回明细由调用方提示。
+    #>
+    param([string]$AppDir, [Parameter(Mandatory)][string]$KeepVersion, [switch]$WhatIf)
+    $res = [pscustomobject]@{ ok = $false; removed = 0; freedMB = 0.0; failed = @(); reason = '' }
+    if (-not $AppDir) { $AppDir = Get-RuntimeAppDir }
+    if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限（系统 WebView2 目录在 Program Files 下）'; return $res }
+    $targets = @(Get-RuntimeVersionDirs -AppDir $AppDir | Where-Object { $_.Name -ne $KeepVersion })
+    if ($targets.Count -eq 0) { $res.ok = $true; $res.reason = '没有其它版本目录，无需清理'; return $res }
+    $fails = New-Object System.Collections.ArrayList
+    foreach ($t in $targets) {
+        if ($WhatIf) { $res.removed++; $res.freedMB += $t.SizeMB; continue }
+        try {
+            Remove-Item -LiteralPath $t.Path -Recurse -Force -ErrorAction Stop
+            $res.removed++
+            $res.freedMB += $t.SizeMB
+            Write-Log ('已删除旧运行时版本目录：' + $t.Name + '（约 ' + $t.SizeMB + ' MB）') 'ok'
+        } catch {
+            [void]$fails.Add($t.Name + '：' + $_.Exception.Message)
+            Write-Log ('旧运行时目录删不掉（可能仍被占用）：' + $t.Name + ' → ' + $_.Exception.Message) 'warn'
+        }
+    }
+    $res.freedMB = [math]::Round($res.freedMB, 1)
+    $res.failed = @($fails)
+    $res.ok = (@($fails).Count -eq 0)
+    if (-not $res.ok) { $res.reason = '有目录被占用：先关掉用 WebView2 的程序（或重启）再清理' }
+    return $res
+}
+
+function Set-EdgeUpdateBlocked {
+    <#
+      .SYNOPSIS
+        「防重装」：禁用 EdgeUpdate 的计划任务与更新服务，阻止系统后台把完整版 WebView2 又装回来。
+      .DESCRIPTION
+        只做两件可逆的事：schtasks 禁用/启用 MicrosoftEdgeUpdateTask*、服务 edgeupdate/edgeupdatem
+        改 Disabled/Manual。**不删服务、不删任务、不写 IFEO、不动任何 ACL** —— 用户随时能 -Restore 撤销。
+        需要管理员；-WhatIf 只列出会处理谁。 #>
+    param([switch]$Restore, [switch]$WhatIf)
+    $res = [pscustomobject]@{ ok = $false; tasks = @(); services = @(); reason = '' }
+    if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; return $res }
+    $doneT = New-Object System.Collections.ArrayList
+    foreach ($t in @('MicrosoftEdgeUpdateTaskMachineCore', 'MicrosoftEdgeUpdateTaskMachineUA')) {
+        $exists = $false
+        try { $exists = [bool](Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) } catch { $exists = $false }
+        if (-not $exists) { continue }
+        if ($WhatIf) { [void]$doneT.Add($t); continue }
+        try {
+            $flag = $(if ($Restore) { '/ENABLE' } else { '/DISABLE' })
+            $o = & schtasks.exe /Change /TN $t $flag 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                [void]$doneT.Add($t)
+                Write-Log ($(if ($Restore) { '已恢复' } else { '已禁用' }) + ' EdgeUpdate 计划任务：' + $t) 'ok'
+            } else {
+                Write-Log ('计划任务 ' + $t + ' 处理失败（返回 ' + $LASTEXITCODE + '）：' + (($o | Out-String).Trim())) 'warn'
+            }
+        } catch {
+            Write-Log ('计划任务 ' + $t + ' 处理失败：' + $_.Exception.Message) 'warn'
+        }
+    }
+    $doneS = New-Object System.Collections.ArrayList
+    foreach ($name in @('edgeupdate', 'edgeupdatem')) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc) { continue }
+        if ($WhatIf) { [void]$doneS.Add($name); continue }
+        try {
+            if ($Restore) {
+                Set-Service -Name $name -StartupType Manual -ErrorAction Stop
+                Write-Log ('已恢复服务 ' + $name + ' 为手动启动') 'ok'
+            } else {
+                if ($svc.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
+                Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
+                Write-Log ('已停止并禁用更新服务：' + $name) 'ok'
+            }
+            [void]$doneS.Add($name)
+        } catch {
+            Write-Log ('服务 ' + $name + ' 处理失败：' + $_.Exception.Message) 'warn'
+        }
+    }
+    $res.tasks = @($doneT)
+    $res.services = @($doneS)
+    $res.ok = ((@($doneT).Count + @($doneS).Count) -gt 0)
+    if (-not $res.ok) { $res.reason = '没有找到可处理的 EdgeUpdate 计划任务或服务' }
+    return $res
+}
+
+function Invoke-StorageDetach {
+    <#
+      .SYNOPSIS
+        断链复原：把符号链接 / 硬链接换回真实副本，用于切回「独立」模式。
+      .DESCRIPTION
+        逐文件：把当前路径的内容复制成 `<name>.wv2mat` → 删掉链接本身 → 改名为原名。
+        Copy-Item 会跟随链接取真实内容，所以符号链接（三合一）与硬链接（二合一）共用一套流程；
+        复制源永远是文件自己 —— 不依赖 WinSxS 组件目录还在不在（LCU 清掉之后照样能复原）。
+      .OUTPUTS
+        ok / reason / materialized / failed / failedItems / dir
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Dir,
+        [switch]$DropMarker,
+        [switch]$WhatIf
+    )
+    $res = [pscustomobject]@{ ok = $false; reason = ''; materialized = 0; failed = 0; failedItems = @(); dir = $Dir }
+    if (-not (Test-Path -LiteralPath $Dir)) { $res.reason = '目录不存在'; return $res }
+    $fails = New-Object System.Collections.ArrayList
+    $links = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -ErrorAction SilentlyContinue |
+               Where-Object { $_.LinkType -eq 'SymbolicLink' -or $_.LinkType -eq 'HardLink' })
+    foreach ($f in $links) {
+        if ($WhatIf) { $res.materialized++; continue }
+        $tmp = $f.FullName + '.wv2mat'
+        try {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop }
+            Copy-Item -LiteralPath $f.FullName -Destination $tmp -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop      # 只断链，不动数据
+            Move-Item -LiteralPath $tmp -Destination $f.FullName -Force -ErrorAction Stop
+            $res.materialized++
+        } catch {
+            $res.failed++
+            [void]$fails.Add($f.Name + ' → ' + $_.Exception.Message)
+            # 失败点可能在"已断链、还没改名就位"：临时副本里是完整内容，尽力放回去
+            if (Test-Path -LiteralPath $tmp) {
+                try { Move-Item -LiteralPath $tmp -Destination $f.FullName -Force -ErrorAction Stop }
+                catch { Write-Log ('临时副本保留在 ' + $tmp + '：' + $_.Exception.Message) 'err' }
+            }
+            Write-Log ('断链失败（该文件仍是链接）：' + $f.Name + ' → ' + $_.Exception.Message) 'warn'
+        }
+        Invoke-UiPump
+    }
+    if (-not $WhatIf -and $DropMarker) {
+        try {
+            $mk = Join-Path $Dir '.inbox-link.json'
+            if (Test-Path -LiteralPath $mk) { Remove-Item -LiteralPath $mk -Force -ErrorAction Stop }
+        } catch { Write-Log ('删除三合一标记失败：' + $_.Exception.Message) 'warn' }
+    }
+    $res.failedItems = @($fails)
+    $res.ok = ($res.failed -eq 0)
+    if (-not $res.ok) { $res.reason = ('{0} 个文件未能复原' -f $res.failed) }
     return $res
 }
 

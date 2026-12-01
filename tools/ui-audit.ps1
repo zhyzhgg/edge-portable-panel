@@ -118,16 +118,24 @@ function Get-PanelHwnd([int]$hostPid, [int]$timeoutSec = 15) {
 function Get-Descendants($el) {
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     $out = New-Object System.Collections.ArrayList
-    function Walk($node, $depth) {
+    # $skip：整棵 tooltip 子树都不收。ToolTip 是窗体的"拥有窗口"，UIA 会把它连同里面的文字节点
+    # 一起当成窗体的子节点枚举出来，于是长文案 tooltip 被误判成"控件重叠"（实测 365×14px）。
+    # 只按 ClassName/ControlType 过滤节点本身不够 —— 漏掉的是它的子节点（名字为空）。
+    function Walk($node, $depth, [bool]$skip) {
         if ($depth -gt 8) { return }
         $child = $walker.GetFirstChild($node)
         while ($child -ne $null) {
-            [void]$out.Add([pscustomobject]@{ El = $child; Depth = $depth; Parent = $node })
-            Walk $child ($depth + 1)
+            $cls = ''
+            try { $cls = [string]$child.Current.ClassName } catch { }
+            $isTip = $skip -or ($cls -like 'tooltips_class32*') -or ($cls -eq 'Ghost') -or ($cls -eq 'SysShadow')
+            if (-not $isTip) {
+                [void]$out.Add([pscustomobject]@{ El = $child; Depth = $depth; Parent = $node })
+            }
+            Walk $child ($depth + 1) $isTip
             $child = $walker.GetNextSibling($child)
         }
     }
-    Walk $el 0
+    Walk $el 0 $false
     return $out
 }
 
