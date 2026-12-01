@@ -2069,7 +2069,7 @@ function Show-UpdateOptionsDialog {
     # ── 说明行（高度按实测）──
     # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行，
     # 视觉上像被切断（2026-12-01 目视反馈）。两排各自按实测高度排版，仍遵循 §1.3「不写死高度」。
-    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未部署' })。"
+    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未安装' })。"
     $leadL2 = '选择下面的存储模式决定本次下载/部署的目标版本与占用。'
     $y = $pad
     foreach ($t in @($leadL1, $leadL2)) {
@@ -2104,13 +2104,13 @@ function Show-UpdateOptionsDialog {
     # ── 三种模式：RadioButton(带文字) + 下方灰字副标题 ──
     $rbIndependent = $null; $rbLinked = $null; $rbInbox = $null
     $modes = @(
-        @{ Key = 'independent'; Text = '独立（各自一份文件）'; Disabled = $false
-           Sub = "各自独立文件 · 跟最新 Stable $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
+        @{ Key = 'independent'; Text = '独立'; Disabled = $false
+           Sub = "便携 Edge 与系统 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
         @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
-           Sub = $(if ($LinkedUsable) { "硬链接到便携 Edge · 跟最新 Stable $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MiB" }
+           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB" }
                    else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
         @{ Key = 'inbox';       Text = '三合一（省空间）'; Disabled = (-not $InboxUsable)
-           Sub = $(if ($InboxUsable) { "符号链接到系统组件 · 跟随 inbox $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MiB" }
+           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" }
                    else { $(if ($InboxWhy) { $InboxWhy } else { '当前不可用' }) }) }
     )
     $rbW = $inner - (S 24)
@@ -3947,17 +3947,16 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         $isAdmin = Test-PanelAdmin   # 写 Program Files + 建符号链接都需要管理员，先判掉，别让用户下完包才失败
         $inboxWhy = ''
         if (-not $inboxInfo.complete) {
-            $inboxWhy = '当前不可用：系统 inbox 组件不完整（' + $inboxInfo.reason + '）'
+            $inboxWhy = '系统组件不完整（' + $inboxInfo.reason + '）'
         } elseif (-not $isAdmin) {
-            $inboxWhy = '当前不可用：需要管理员权限（要往 Program Files 写运行时并建符号链接）'
+            $inboxWhy = '需以管理员身份运行（需写入系统目录并创建符号链接）'
         } elseif (-not $inboxVer) {
-            $inboxWhy = '当前不可用：读不到系统 inbox 版本'
+            $inboxWhy = '读不到系统组件版本'
         } else {
             $vLocal = $null; $vInbox = $null
             try { if ($local) { $vLocal = [version]$local }; $vInbox = [version]$inboxVer } catch { }
             if ($vLocal -and $vInbox -and ($vLocal -gt $vInbox)) {
-                $inboxWhy = ('当前不可用：便携 Edge ' + $local + ' 高于系统 inbox ' + $inboxVer +
-                             '。如需切换三合一，请先暂停更新便携 Edge，待系统后续累积更新使 inbox ≥ ' + $local + ' 后再启用。')
+                $inboxWhy = ('便携版 (' + $local + ') 高于系统组件 (' + $inboxVer + ')，不支持降级；需等系统更新追平后再启用')
             } else {
                 $inboxUsable = $true
             }
@@ -3970,11 +3969,11 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         $linkedUsable = $true; $linkedWhy = ''
         if (-not $isAdmin) {
             $linkedUsable = $false
-            $linkedWhy = '当前不可用：需要管理员权限（运行时目录在 Program Files）'
+            $linkedWhy = '需以管理员身份运行（需写入系统 WebView2 目录）'
         }
         if ($isAdmin -and $sysVol -and $pkgVol -and ($pkgVol -ne $sysVol)) {
             $linkedUsable = $false
-            $linkedWhy = ('当前不可用：二合一要求与系统盘同卷（面板在 ' + $pkgVol + '，系统盘 ' + $sysVol + '）；跨卷只能整份复制，约 +521 MiB')
+            $linkedWhy = ('需与系统盘同卷（当前在 ' + $pkgVol + '，系统盘 ' + $sysVol + '），跨卷请选「独立」或「三合一」')
         }
         $pkg0 = $null
         $lastStorage = Get-StorageCfg
@@ -4317,7 +4316,7 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                     else { Write-Log ('运行时三合一未完成（' + $ri.reason + '）；保持现状') 'warn' }
                     $re = Invoke-EdgeInboxAlign -EdgeDir $edgeRoot
                     if ($re.ok) { Write-Log ('便携 Edge 已三合一：' + $re.linked + ' 个文件指向系统组件') 'ok' }
-                    else { Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；本次按二合一保留') 'warn'; $storageMode = 'linked' }
+                    else { Write-Log ('便携 Edge 三合一未完成（' + $re.reason + '）；便携 Edge 保持独立文件') 'warn'; $storageMode = 'linked' }
                     $storageOk = ($ri.ok -and $re.ok)
                 } else {
                     Write-Log '独立模式：不做联动（若原来已是链接/三合一，需手动还原为完整副本）' 'warn'
