@@ -465,12 +465,34 @@ function Resolve-EdgePackageByVersion {
     try {
         for ($page = 1; $page -le $MaxPages; $page++) {
             $api = 'https://api.github.com/repos/' + $repo + '/releases?per_page=100&page=' + $page
+            # 用 GetAsync 而不是 GetStringAsync：403 时 GetStringAsync 直接抛异常，拿不到响应头，
+            # 就没法告诉用户「是限流、剩几次、几点重置」。未认证匿名请求只有 60 次/小时（按 IP）。
+            $resp = $null
             try {
-                $json = $hc.GetStringAsync($api).GetAwaiter().GetResult()
+                $resp = $hc.GetAsync($api).GetAwaiter().GetResult()
+                if (-not $resp.IsSuccessStatusCode) {
+                    $code = [int]$resp.StatusCode
+                    if ($code -eq 403 -or $code -eq 429) {
+                        $remain = ''; $resetAt = ''
+                        try { $remain = [string]($resp.Headers.GetValues('X-RateLimit-Remaining') | Select-Object -First 1) } catch { }
+                        try {
+                            $rU = $resp.Headers.GetValues('X-RateLimit-Reset') | Select-Object -First 1
+                            if ($rU) { $resetAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$rU).LocalDateTime.ToString('HH:mm') }
+                        } catch { }
+                        $res.reason = ('GitHub API 限流（匿名每小时 60 次；剩余 ' + $(if($remain){$remain}else{'未知'}) +
+                                       '，约 ' + $(if($resetAt){$resetAt}else{'稍后'}) + ' 重置）。可稍后重试，或改用二合一/独立模式')
+                    } else {
+                        $res.reason = ('查询上游失败：HTTP ' + $code + ' ' + $resp.ReasonPhrase)
+                    }
+                    return $res
+                }
+                $json = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                 $rels = $json | ConvertFrom-Json
             } catch {
                 $res.reason = '查询上游失败：' + $_.Exception.GetBaseException().Message
                 return $res
+            } finally {
+                if ($resp) { try { $resp.Dispose() } catch { } }
             }
             if (-not $rels -or @($rels).Count -eq 0) { break }
             foreach ($r in $rels) {
