@@ -1002,6 +1002,7 @@ function Set-EdgeUpdateBlocked {
         $policyNames += @('UpdateDefault', 'AutoUpdateCheckPeriodMinutes')
     }
     $doneP = New-Object System.Collections.ArrayList
+    $applied = New-Object System.Collections.ArrayList   # 本次真正生效的值（用于展示，不等于要记账）
     if ($Restore) {
         # 只删**本面板自己写过**的值：从写入记录里取名单。没有记录就一律不动 ——
         # 本机可能本来就有别人（或早期手工）配的政策，整键/整值盲删会误伤（2026-12-02 评审）。
@@ -1078,10 +1079,18 @@ function Set-EdgeUpdateBlocked {
                 if ($k) {
                     try {
                         foreach ($n in $policyNames) {
+                            # 先看这个值原本存不存在：只给"由面板新建"的值记账，
+                            # 否则 -Restore 会把用户原本就有的配置一并删掉（2026-12-02 评审）。
+                            $hadBefore = ($null -ne $k.GetValue($n, $null))
                             $k.SetValue($n, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
                             $back = $k.GetValue($n, $null)   # 读回校验：被策略/杀软静默拦下时写入是假象
                             if ($null -ne $back -and [int]$back -eq 0) {
-                                if (-not ($doneP -contains $n)) { [void]$doneP.Add($n) }
+                                if (-not ($applied -contains $n)) { [void]$applied.Add($n) }
+                                if (-not $hadBefore) {
+                                    if (-not ($doneP -contains $n)) { [void]$doneP.Add($n) }
+                                } else {
+                                    Write-Log ('政策值 ' + $n + ' 原本已存在（值相同），保留并**不记入**写入记录，恢复时不会删除它') 'ok'
+                                }
                             } else {
                                 Write-Log ('政策值写入后读回不一致：' + $n) 'warn'
                             }
@@ -1091,7 +1100,7 @@ function Set-EdgeUpdateBlocked {
             } finally { $base.Close() }
         } catch { Write-Log ('写 EdgeUpdate 政策失败：' + $_.Exception.Message) 'warn' }
     }
-    $res.policy = @($doneP | Sort-Object -Unique)
+    $res.policy = @($applied | Sort-Object -Unique)
     # 落"写入记录"：恢复时只删这里记过的名字，绝不盲删本机原有政策（2026-12-02 评审）
     if (@($res.policy).Count -gt 0) {
         try {
@@ -1110,7 +1119,7 @@ function Set-EdgeUpdateBlocked {
         } catch { Write-Log ('写入记录保存失败（不影响防重装）：' + $_.Exception.Message) 'warn' }
     }
     if (@($res.policy).Count -gt 0) {
-        Write-Log ('政策层已生效（仅 WebView2）：' + (@($res.policy) -join '、') + ' = 0') 'ok'
+        Write-Log ('政策层已生效（' + $(if ($Global) { '含全局停更：系统 Edge 也不会自动更新' } else { '仅 WebView2' }) + '）：' + (@($res.policy) -join '、') + ' = 0') 'ok'
     }
     # 提示：本机若原本就有全局停更值，说明它来自别处，恢复时不会被删
     foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64)) {

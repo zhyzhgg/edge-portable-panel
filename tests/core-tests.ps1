@@ -808,6 +808,10 @@ if (Want 'wire') {
         (($epSrc -match 'blockGlobal = \[bool\]\$Opt\.BlockGlobal') -and ($epSrc -match '-BlockGlobal:\(\[bool\]\$req\.blockGlobal\)'))
     Assert-True 'wire' '收尾弹窗有 -AlwaysShow，且冒烟真的构造（不再只走早退分支）' `
         (($epSrc -match '\[switch\]\$BeforeBuild, \[switch\]\$AlwaysShow') -and ($epSrc -match 'Show-RuntimeCleanupDialog -KeepVersion \$keepV.*-AlwaysShow'))
+    Assert-True 'wire' '政策记账只记「原本不存在、由面板新建」的值' `
+        (($ibSrc -match '\$hadBefore = \(\$null -ne \$k\.GetValue\(\$n, \$null\)\)') -and ($ibSrc -match 'if \(-not \$hadBefore\)'))
+    Assert-True 'wire' '政策层日志措辞随 -Global 变化（不再一律说仅 WebView2）' `
+        ($ibSrc -match '含全局停更：系统 Edge 也不会自动更新')
     Assert-True 'wire' '-Restore -WhatIf 用只读句柄（无管理员也能列出）' `
         ($ibSrc -match 'OpenSubKey\(\$policyPath, \(-not \$WhatIf\)\)')
     Assert-True 'wire' '-Restore -WhatIf 只列不删（WhatIf 分支在 DeleteValue 之前）' `
