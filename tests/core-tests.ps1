@@ -404,8 +404,8 @@ if (Want 'inbox') {
 
     # 清单：29 条、无重复、<ver> 占位符只出现一次
     $rels = Get-RuntimeRelList
-    Assert-Eq 'inbox' '运行时清单 29 条' 29 @($rels).Count
-    Assert-True 'inbox' '清单无重复项' (@($rels | Sort-Object -Unique).Count -eq 29)
+        Assert-Eq 'inbox' '运行时清单 28 条' 28 @($rels).Count
+        Assert-True 'inbox' '清单无重复项' (@($rels | Sort-Object -Unique).Count -eq 28)
     Assert-Eq 'inbox' '<ver> 占位符仅一处' 1 @($rels | Where-Object { $_ -match '<ver>' }).Count
 
     $src = Join-Path $work 'inbox-src'
@@ -749,8 +749,8 @@ if (Want 'wire') {
         (($hostSrc -match 'IsHeadlessChild') -and ($hostSrc -match 'StorageRaise'))
     Assert-True 'wire' '单实例守卫确实调用了 IsHeadlessChild' ($hostSrc -match '!IsHeadlessChild\(args\)')
     Assert-True 'wire' '更新弹窗不再按 isAdmin 置灰' (-not ($epSrc -match '需以管理员身份运行（需写入系统 WebView2 目录）'))
-    Assert-True 'wire' '更新弹窗把 UacNote 传进去了' ($epSrc -match '-UacNote \$uacNote')
-    Assert-True 'wire' '子进程结束不再无条件解锁（$wasBusy）' ($epSrc -match 'if \(-not \$wasBusy\) \{ Set-Busy \$false \}')
+        Assert-True 'wire' '更新确认框展示「沿用当前」模式与预计占用' `
+            (($epSrc -match '（沿用当前；要换档请点主界面') -and ($epSrc -match '预计占用：'))
     Assert-True 'wire' '一键编译.bat 检查 7za.exe 且不再提 7zr' (($batSrc -match '7za\.exe') -and (-not ($batSrc -match '7zr\.exe')))
     Assert-True 'wire' 'Set-RuntimeRegistration 保留既有 name' ($ibSrc -match "GetValue\('name'")
 
@@ -761,8 +761,8 @@ if (Want 'wire') {
     Assert-True 'wire' '瘦身保护 msedgewebview2.exe（二合一的宿主 exe）' `
         (($tuneSrc -match "'msedgewebview2\.exe',") -and (-not ($tuneSrc -match "(?m)^\s+'msedgewebview2\.exe'\s*$")))
     Assert-True 'wire' '硬链接缺源会拦（criticalMissing）' (($ibSrc -match 'criticalMissing') -and ($ibSrc -match '更新并瘦身'))
-    Assert-True 'wire' '两弹窗共用 New-ModeOptionDialog' `
-        (($epSrc -match 'function New-ModeOptionDialog') -and ([regex]::Matches($epSrc, 'New-ModeOptionDialog -Title').Count -eq 2))
+        Assert-True 'wire' '存储模式弹窗仍用 New-ModeOptionDialog（更新弹窗已收口删除）' `
+            (($epSrc -match 'function New-ModeOptionDialog') -and ([regex]::Matches($epSrc, 'New-ModeOptionDialog -Title').Count -eq 1))
     Assert-True 'wire' '更新弹窗改用 Get-StorageModeState -WithUpdate' ($epSrc -match 'Get-StorageModeState -WithUpdate')
     Assert-True 'wire' '死参数已清干净（FallbackDir / SkipRegistry）' `
         (($ibSrc -notmatch '\$FallbackDir') -and ($ibSrc -notmatch '\$SkipRegistry'))
@@ -789,8 +789,8 @@ if (Want 'wire') {
     Assert-True 'wire' '无便携包时存储模式行标明"部署后可切换"' ($epSrc -match '部署后可切换')
     Assert-True 'wire' '无包时 tooltip 不再误用"模式无法识别"' `
         (($epSrc -match '\$tip = if \(\$script:noPackage\)') -and ($epSrc -match '部署一套便携 Edge 后，可在这里切换存储模式'))
-    Assert-True 'wire' '跨卷部署确认框文案自洽（不复用带后缀的 LinkedWhy）' `
-        (($epSrc -match '不同卷，无法使用「二合一」') -and (-not ($epSrc -match "'说明：' \+ \`$\(if \(\`$plan\.Why\)")))
+        Assert-True 'wire' '更新/部署确认框已统一（不再有 Picker 分支与 plan.Why）' `
+                ((-not ($epSrc -match '\$plan\.Why')) -and (-not ($epSrc -match '\$plan = Resolve-UpdateModePlan')) -and ($epSrc -match '现在开始下载并'))
     Assert-True 'wire' '确认框不再替未实测的跨卷三合一打包票' `
         (-not ($epSrc -match '日后系统自带 WebView2 版本追平便携版后，可在「存储模式」里切到三合一'))
     Assert-True 'wire' '三合一跨卷时标注"尚未实测"' ($epSrc -match '跨卷符号链接，尚未实测')
@@ -828,8 +828,8 @@ if (Want 'wire') {
     # ---- v1.4.7：评审第三轮抓到的 2 处真 Bug + 1 处取舍 ----
     Assert-True 'wire' '没有 Data\ 时不做"更新前备份"（否则红框）' `
         ($epSrc -match '还没有 Data\\（首次部署，无用户数据可备份），跳过')
-    Assert-True 'wire' '同卷首次部署仍提供三合一（跨卷才不给）' `
-        ($epSrc -match '\$State\.CanInbox -and \(\$State\.SameVolume -or -not \$Fresh\)')
+        Assert-True 'wire' '更新按磁盘实测继承模式（unknown 兜底独立）' `
+            (($epSrc -match 'Get-EdgeStorageMode -EdgeDir \$edgeRoot') -and ($epSrc -match 'unknown') -and ($epSrc -match 'curModeNow = ''independent'''))
     Assert-True 'wire' '无包时 tooltip 尾巴不再拼「点这里切换」' `
         ($epSrc -match "if \(\`$script:noPackage\) \{ '' \} else \{ '；点这里切换' \}")
     Assert-True 'wire' '首次部署的「建议先用独立」文案已随「同卷提供三合一」一并移除' `

@@ -109,7 +109,7 @@ if ($missingDotSource.Count -gt 0) {
            "`n  在 EdgePanel.ps1 的 dot-source 区块补一行：. (Join-Path `$scriptsDir 'core\<文件名>')")
 }
 Write-Host ('dot-source 完整性通过：core\ui 共 ' + $moduleRels.Count + ' 个模块均已加载') -ForegroundColor DarkGray
-# ---- 预检：运行时 29 文件清单必须与 webview2-lite 的 lite.json 一致 ----
+# ---- 预检：运行时 28 文件清单必须与 webview2-lite 的 lite.json 一致 ----
 # 两份清单手工维护（面板自包含，不引用对方仓库），已经漂移过一次；构建期硬校验，避免再次出错。
 try {
     $siblingProfile = Join-Path (Split-Path -Parent $src) 'webview2-lite\build\profiles\lite.json'

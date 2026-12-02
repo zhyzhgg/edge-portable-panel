@@ -1,5 +1,4 @@
-﻿
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     便携 Edge 面板 —— 单文件 EXE（csc 宿主内嵌全部脚本；本文件即 EdgePanel.ps1）
     集成：瘦身 / 更新 Edge 本体 / 缓存清理与备份 / 推荐策略；由 Host.cs 解包后调用。
@@ -8,7 +7,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.10'
+$script:panelVersion = '1.4.11'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -1022,14 +1021,14 @@ $script:btnUpdateSlim.Enabled = $false
 $script:lnkStorage = New-Object System.Windows.Forms.Label
 $script:lnkStorage.Text = '存储模式：—'
 $script:lnkStorage.Font = $fontSmall
-$script:lnkStorage.ForeColor = $clrMuted
+$script:lnkStorage.ForeColor = $clrAccent   # 唯一入口，用强调色让它明显可点（2026-12-02 收口后它不再是"静态备注"）
 $script:lnkStorage.AutoSize = $false
 $script:lnkStorage.TextAlign = 'MiddleLeft'
 $script:lnkStorage.Cursor = 'Hand'
 $script:lnkStorage.Location = New-Object System.Drawing.Point((S 14), (S 136))
 $script:lnkStorage.Size = New-Object System.Drawing.Size((S 387), (S 18))
 $script:lnkStorage.Add_MouseEnter({ $script:lnkStorage.ForeColor = $clrAccent })
-$script:lnkStorage.Add_MouseLeave({ $script:lnkStorage.ForeColor = $clrMuted })
+$script:lnkStorage.Add_MouseLeave({ $script:lnkStorage.ForeColor = $clrAccent })
 $script:lnkStorage.Add_Click({
     param($s, $e)
     if ($e -is [System.Windows.Forms.MouseEventArgs] -and $e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
@@ -1237,6 +1236,7 @@ function Apply-Status([string]$payloadJson, [switch]$FromCache) {
         if (-not $FromCache -and $s.EdgeRunning -gt 0) {
             Write-Log ('本包 Edge 正在运行（' + $s.EdgeRunning + ' 个进程），瘦身/清理/更新会被拒绝') 'warn'
         }
+        Update-UpdateBtnText
     } catch {
         Write-Log ('刷新状态失败：' + $_.Exception.Message) 'err'
     }
@@ -1406,10 +1406,28 @@ function Set-BtnState($btn, [bool]$on, [System.Drawing.Color]$onColor, [string]$
     if ($text) { $btn.Text = $text }
 }
 
+function Update-UpdateBtnText {
+    <#  两个更新按钮的文案随「是否已安装」切换：空目录说「部署」，已安装说「更新」。
+        5 字宽不变（部署/更新 同宽），不破 123px 布局。 #>
+    $fresh = [bool]$script:noPackage
+    if ($script:btnUpdate) {
+        $script:btnUpdate.Text = if ($fresh) { '下载并部署' } else { '下载并更新' }
+    }
+    if ($script:btnUpdateSlim) {
+        $hl = ($script:btnUpdateSlim.BackColor -eq $clrGo)
+        $script:btnUpdateSlim.Text = if ($fresh) { if ($hl) { '部署并瘦身 →' } else { '部署并瘦身' } }
+                                     else { if ($hl) { '更新并瘦身 →' } else { '更新并瘦身' } }
+    }
+}
+
 function Set-UpdateHighlight([bool]$on) {
     # 有新版：按钮变绿并解锁；没新版/查询失败：恢复普通样式并锁回
     if (-not $script:btnUpdateSlim) { return }
-    Set-BtnState $script:btnUpdateSlim $on $clrGo $(if ($on) { '更新并瘦身 →' } else { '更新并瘦身' })
+    $fresh = [bool]$script:noPackage
+    $txtSlim = if ($fresh) { if ($on) { '部署并瘦身 →' } else { '部署并瘦身' } }
+               else { if ($on) { '更新并瘦身 →' } else { '更新并瘦身' } }
+    if ($script:btnUpdate) { $script:btnUpdate.Text = if ($fresh) { '下载并部署' } else { '下载并更新' } }
+    Set-BtnState $script:btnUpdateSlim $on $clrGo $txtSlim
     # 静默自动检查不会走 Set-Busy，所以这里必须自己把按钮解锁/锁回；但长任务进行中（isBusy）不许提前解锁
     if (-not $script:isBusy) {
         if ($script:btnUpdate) { $script:btnUpdate.Enabled = $on }
@@ -2158,137 +2176,6 @@ function New-ModeOptionDialog {
     return [pscustomobject]@{ Dialog = $dlg; Modes = $rbs; NextY = $y; W = $w; Pad = $pad; Inner = $inner }
 }
 
-function Resolve-UpdateModePlan {
-    <#
-      .SYNOPSIS
-        决定「更新并瘦身」这一次该弹什么、默认走哪一档。
-      .DESCRIPTION
-        用户预期（2026-12-01 实测反馈）：目录已切到 D 盘、跨卷二合一根本不可用时，不该再用「选存储模式」
-        来烦人，直接按唯一可行的档位部署、改弹一个「是否在此目录部署」的二次确认即可。
-        规则：
-          · **首次部署**（还没装 Edge）且只有一档有意义 → `Picker=$false`（走部署确认）
-          · 首次部署但同卷（独立/二合一都能选）→ `Picker=$true`（这是真选择，二合一能省约 500 MB）
-          · 已安装 → `Picker=$true`（涉及版本线，必须让用户选）
-        三合一在**同卷**首次部署时仍然提供（否则装完最新版就再也回不到三合一，只能等 LCU 追平）；
-        对全新部署不是合理默认；想用三合一，把包建起来后从「存储模式 · 切换」进即可。
-      .OUTPUTS
-        @{ Picker; Mode; Available; Why }
-    #>
-    param(
-        [Parameter(Mandatory)]$State,
-        [switch]$Fresh,
-        [string]$LastMode = 'linked'
-    )
-    $available = @('independent')
-    if ($State.CanLinked) { $available += 'linked' }
-    # 跨卷首次部署不弹选择框（下面 Picker=False），所以那条路上不需要把三合一算进来；同卷首次部署必须保留三合一可选，
-    # 否则装完最新版（比 inbox 新）就再也回不到三合一，只能干等 LCU 追平（2026-12-01 评审指出的取舍）。
-    if ($State.CanInbox -and ($State.SameVolume -or -not $Fresh)) { $available += 'inbox' }
-    $def = if ($LastMode -in @('independent', 'linked', 'inbox') -and ($available -contains $LastMode)) { $LastMode } else { 'independent' }
-    $picker = $true
-    $why = ''
-    if ($Fresh -and -not $State.CanLinked) {
-        # 首次部署 + 跨卷：只有「独立」一条路，别弹选择框
-        $picker = $false
-        $def = 'independent'
-        $why = $(if ($State.LinkedWhy) { $State.LinkedWhy } else { '首次部署且与系统盘不同卷' })
-    }
-    return [pscustomobject]@{ Picker = $picker; Mode = $def; Available = $available; Why = $why }
-}
-
-function Show-UpdateOptionsDialog {
-    <#
-      .SYNOPSIS
-        更新/部署前的选项框：说明 + 三档存储模式 + 「完成后瘦身」勾选。
-      .DESCRIPTION
-        复用既有弹窗外壳（New-DialogBase + Add-DialogFooter + Measure-TextWidthDpi），
-        与 Show-BackupDialog 保持同一套排版口径；-RunOnce 下直接返回默认值不弹窗。
-      .PARAMETER InboxUsable
-        三合一当前是否可用（版本 <= inbox、inbox 完整、有权限）。不可用时该项置灰并显示原因。
-      .OUTPUTS
-        @{ Ok; Mode = 'independent'|'linked'|'inbox'; WithSlim }
-    #>
-    param(
-        [string]$CurVer = '',
-        [string]$StableVer = '',
-        [string]$InboxVer = '',
-        [bool]$InboxUsable = $false,
-        [string]$InboxWhy = '',
-        [string]$DefaultMode = 'linked',
-        [bool]$WithSlimDefault = $false,
-        [string]$Note = '',
-        [bool]$LinkedUsable = $true,
-        [string]$LinkedWhy = '',
-        [string]$UacNote = '',      # 非管理员时由调用方传「（执行时将弹一次 UAC）」，只加在可选档的副标题上
-        [switch]$AlwaysShow    # 仅自测用：RunOnce 下也真正构造弹窗（供 UpdateDialogSmoke 验证排版与置灰）
-    )
-    $fallback = @{ Ok = $false; Mode = $(if ($DefaultMode -in @('independent','linked','inbox')) { $DefaultMode } else { 'linked' }); WithSlim = $WithSlimDefault }
-    # 回落链：三合一不可用 → 二合一；二合一跨卷不可用 → 独立（都不是用户明确选的，别静默失败）
-    if (-not $InboxUsable -and $fallback.Mode -eq 'inbox') { $fallback.Mode = 'linked' }
-    if (-not $LinkedUsable -and $fallback.Mode -eq 'linked') { $fallback.Mode = 'independent' }
-    if ($RunOnce -and -not $AlwaysShow) { $fallback.Ok = $true; return $fallback }
-    if (-not $form -or $form.IsDisposed) { $fallback.Ok = $true; return $fallback }
-
-    $leadL1 = "当前版本：$(if ($CurVer) { $CurVer } else { '未安装' })"
-    $leadL2 = '选择下面的存储模式决定本次下载/部署的目标版本与占用。'
-    # 说明分两排：第一排只放「当前版本」，第二排才是模式说明 —— 合成一段会在「目标版本与占用」处折行。
-    $modes = @(
-        @{ Key = 'independent'; Text = '独立'; Disabled = $false
-           Sub = "Edge 与 WebView2 各自独立 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 1.08 GB" },
-        @{ Key = 'linked';      Text = '二合一（推荐）'; Disabled = (-not $LinkedUsable)
-           Sub = $(if ($LinkedUsable) { "系统 WebView2 共用便携 Edge 文件 · 跟最新正式版 $(if ($StableVer) { '(' + $StableVer + ')' }) · 约 566 MB$UacNote" }
-                   else { $(if ($LinkedWhy) { $LinkedWhy } else { '当前不可用' }) }) },
-        @{ Key = 'inbox';       Text = '三合一（省空间）'; Disabled = (-not $InboxUsable)
-           Sub = $(if ($InboxUsable) { "与系统组件共用文件 · 锁定系统版本 $(if ($InboxVer) { '(' + $InboxVer + ')' }) · 约 26 MB" + $(if ($InboxVer -and $CurVer -and $CurVer -ne $InboxVer) { ' · 本次会先下载该版本' } else { '' }) + $UacNote }
-                   else { $(if ($InboxWhy) { $InboxWhy } else { '当前不可用' }) }) }
-    )
-    $bd = New-ModeOptionDialog -Title '更新便携 Edge' -Lead @($leadL1, $leadL2) -Note $Note -Modes $modes -DefaultMode $fallback.Mode
-    $dlg = $bd.Dialog; $y = $bd.NextY; $w = $bd.W; $pad = $bd.Pad; $inner = $bd.Inner
-    $rbIndependent = $bd.Modes['independent']; $rbLinked = $bd.Modes['linked']; $rbInbox = $bd.Modes['inbox']
-
-    # ── 完成后瘦身（勾选行：glyph 与文字拆两个控件，§7.2）──
-    $y += (S 6)
-    $chk = New-Object System.Windows.Forms.CheckBox
-    $chk.Text = ''
-    $chk.AutoSize = $false
-    $chk.CheckAlign = 'MiddleCenter'
-    $chk.Size = New-Object System.Drawing.Size((S 20), (S 26))
-    $chk.Checked = $WithSlimDefault
-    $chk.ForeColor = $clrText
-    $chk.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
-    $dlg.Controls.Add($chk)
-
-    $chkLbl = New-Object System.Windows.Forms.Label
-    $chkLbl.AutoSize = $false
-    $chkLbl.Size = New-Object System.Drawing.Size(([int](((Measure-TextWidthDpi '完成后执行瘦身' $fontBase) + (S 6)))), (S 26))
-    $chkLbl.TextAlign = 'MiddleLeft'
-    $chkLbl.ForeColor = $clrText
-    $chkLbl.Text = '完成后执行瘦身'
-    $chkLbl.Location = New-Object System.Drawing.Point(($pad + (S 22)), $y)
-    $chkLbl.Add_Click({ $chk.Checked = -not $chk.Checked })
-    $dlg.Controls.Add($chkLbl)
-
-    $hintSlim = New-Object System.Windows.Forms.Label
-    $hintSlim.AutoSize = $false
-    $hintSlim.TextAlign = 'MiddleLeft'
-    $hintSlim.Size = New-Object System.Drawing.Size(($inner - $chkLbl.Width - (S 30)), (S 26))
-    $hintSlim.Font = $fontSmall
-    $hintSlim.ForeColor = $clrMuted
-    $hintSlim.Text = '（瘦身会删语言包等可再下的文件）'
-    $hintSlim.Location = New-Object System.Drawing.Point(($chkLbl.Right + (S 8)), $y)
-    $dlg.Controls.Add($hintSlim)
-    $y += (S 26)
-
-    $ft = Add-DialogFooter $dlg $w ($y + (S 4)) '开始更新' 'primary' '取消'
-    $res = $dlg.ShowDialog($form)
-    $mode = if ($rbInbox -and $rbInbox.Checked) { 'inbox' }
-            elseif ($rbIndependent -and $rbIndependent.Checked) { 'independent' }
-            else { 'linked' }
-    $slim = [bool]$chk.Checked
-    try { $dlg.Dispose() } catch { }
-    if ($res -ne 'OK') { return @{ Ok = $false; Mode = $mode; WithSlim = $slim } }
-    return @{ Ok = $true; Mode = $mode; WithSlim = $slim }
-}
 function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确定', [string]$cancelText = '取消', [switch]$Danger, [switch]$FocusCancel, [string]$WarnText = '') {
     # 统一的自绘确认框（深色主题）：确定=绿色 primary；取消=secondary；-Danger 时确定变红
     if ($RunOnce) { return $true }
@@ -3154,11 +3041,17 @@ function Test-ArchiveSafe([string]$path, [string]$pw, [string]$packer) {
 
 
 
-function Prompt-IfEdgeRunning {
+function Prompt-IfEdgeRunning([switch]$LogOnly) {
+    <#  -LogOnly：只记日志、不弹模态框。启动时用这个 —— 用户可能只是打开面板看一眼状态/查版本/切目录，
+        一进来就被"要不要关 Edge"打断体验很差；真正点到需要关 Edge 的操作（更新/瘦身/清理/备份/恢复/切模式）时再问。 #>
     if ($env:EP_NO_PROMPT -eq '1' -or $RunOnce -or $script:closeRequested -or $form.IsDisposed) { return }
     $running = @(Get-PackageProcs)
     if ($running.Count -gt 0) {
         Write-Log ('检测到本包 Edge 正在运行（' + $running.Count + ' 个进程）') 'warn'
+        if ($LogOnly) {
+            Write-Log '保持运行；等你要瘦身/清理/备份/切换模式时，面板会再问一次要不要关。' 'warn'
+            return
+        }
         $script:startupModalShown = $true   # 启动期已弹过框，后续启动期弹窗让位（避免连着弹两个）
         $ansRun = $(if (Show-DialogAsk 'Edge 正在运行' ("当前便携包 Edge 正在运行（" + $running.Count + " 个进程）。`r`n`r`n" + "执行瘦身、清理或更新前需先退出浏览器。`r`n`r`n" + "是否现在关闭？（先正常关闭窗口，8 秒未退出将强制结束，不影响系统其他浏览器）") '关闭并继续' '暂不') { 'Yes' } else { 'No' })
         if ($ansRun -eq 'Yes') { Close-Edge }
@@ -3543,6 +3436,39 @@ function Invoke-RestoreBackup([switch]$Auto) {
         if (-not (Test-Path -LiteralPath $prefFile) -or (Get-Item -LiteralPath $prefFile).Length -lt 10) { throw '备份里的 Default\Preferences 缺失或为空，拒绝覆盖现有数据' }
         if (-not (Test-Path -LiteralPath (Join-Path $tmpData 'Default\Bookmarks'))) { Write-Log '提示：这个包里没有书签文件（可能当时就没收藏）' 'warn' }
 
+        # ⑤.5 版本护栏（2026-12-02 P1）：`Data\Last Version` 记录备份数据对应的 Edge 版本，
+        # 向下不兼容 —— 把 158 的备份灌进 154 三合一，Chromium 会判"配置文件来自较新版本"，
+        # 轻则重置部分数据、重则丢登录态。落点必须在**解压后、原子替换 Data\ 之前**：
+        # 加密包（7z -mhe=on）解密前读不到内容；此时取消只需删 $tmp，原 Data\ 毫发无损。
+        if ($isFull) {
+            Write-Log '恢复[5/7] 完整包（含 Edge\）：Edge 与 Data 同源，版本天然一致，跳过降级校验'
+        } else {
+            $lvFile = Join-Path $tmpData 'Last Version'
+            $bakVer = ''
+            if (Test-Path -LiteralPath $lvFile) {
+                try { $bakVer = ([System.IO.File]::ReadAllText($lvFile, [System.Text.Encoding]::UTF8)).Trim() } catch { }
+            }
+            $curVer = Get-LocalVersion
+            $vB = $null; $vC = $null
+            if ($bakVer -and [version]::TryParse($bakVer, [ref]$vB) -and [version]::TryParse($curVer, [ref]$vC) -and $vB -gt $vC) {
+                $msgV = "备份里的用户数据来自更高版本（" + $bakVer + "），当前便携 Edge 是 " + $curVer + "。`r`n`r`n" +
+                        "直接用低版本启动会触发 Chromium 的「配置文件来自较新版本」保护：轻则部分数据被重置，重则丢登录态与扩展配置。`r`n`r`n" +
+                        "建议先升级便携 Edge（点「更新并瘦身」）再恢复。仍要继续吗？"
+                Write-Log ('备份数据版本 ' + $bakVer + ' 高于当前便携版 ' + $curVer + '，需用户确认') 'warn'
+                if ($RunOnce -or $Auto) {
+                    Write-Log '（无界面模式：已跳过降级确认，按继续处理；如需拦截请在界面里操作）' 'warn'
+                } elseif (-not (Show-DialogAsk '备份数据来自更高版本' $msgV '仍然恢复' '取消' -Danger -FocusCancel)) {
+                    Write-Log '已取消恢复（备份数据版本高于当前便携版）'
+                    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+                    return
+                } else {
+                    Write-Log '用户选择仍然恢复（版本差异已记录）' 'warn'
+                }
+            } else {
+                Write-Log ('恢复[5/7] 备份数据版本 ' + $(if ($bakVer) { $bakVer } else { '未知（老备份没有 Last Version）' }) + ' ≤ 当前 ' + $curVer + '，版本校验通过')
+            }
+        }
+
         # ⑥ 完整包：先把 Edge 本体铺回来（R5：改名前后打日志 + 杀软瞬时占用重试）
         if ($isFull) {
             $tmpEdge = Join-Path $tmp 'Edge'
@@ -3555,6 +3481,7 @@ function Invoke-RestoreBackup([switch]$Auto) {
             # PWA 快捷方式的目标一起换掉 ⇒ 这里立刻补齐（有就什么都不做）
             try { [void](Sync-RootProxy $edgeRoot) } catch { }
             Write-Log ('已用完整包里的 Edge 本体替换（旧本体在 ' + (Split-Path $oldEdge -Leaf) + '，确认正常后可手动删）') 'warn'
+            Write-Log '注意：完整包里的 Edge\ 是实体文件，原本的链接（二合一/三合一）已被覆盖；如需恢复共用请点「存储模式 · 切换」' 'warn'
         }
 
         # ⑦ 原子切换 Data：现用改名 → 新数据改名上位（R5：前后日志 + 3 次重试）
@@ -4144,7 +4071,11 @@ function Get-StorageModeState {
 
     $vL = $null; $vI = $null
     if (-not $info.complete) {
-        $st.CanInbox = $false; $st.InboxWhy = ('系统组件不可用：' + $info.reason)
+            # 低版本 Windows 没有这个组件（Win11 22H2+ 才内置），给出人能看懂的说明而不是裸错误
+            $st.CanInbox = $false
+            $st.InboxWhy = if ($info.reason -like 'inbox 目录不存在*') {
+                '本机 Windows 未内置 WebView2 组件（需 Win11 22H2 及以上）；可用「二合一」或「独立」'
+            } else { '系统组件不可用：' + $info.reason }
     } elseif (-not [version]::TryParse($st.InboxVer, [ref]$vI)) {
         $st.CanInbox = $false; $st.InboxWhy = '读不到系统组件版本'
     } elseif (-not [version]::TryParse($st.LocalVer, [ref]$vL)) {
@@ -4198,7 +4129,15 @@ function Show-StorageModeDialog {
            Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' + $(if (-not $st.SameVolume) { ' · 跨卷符号链接，尚未实测' } else { '' }) + $st.UacNote }
                    else { $(if ($st.InboxWhy) { $st.InboxWhy } else { '当前不可用' }) }) }
     )
-    $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Modes $modes -DefaultMode $defMode
+    # 已停用 WebView2 自动更新时，顺手给一条恢复指引（入口在 GUI 里能开、也得能关）
+    $noteEdgeUpd = ''
+    try {
+        $recF = Join-Path (Get-RuntimeCacheDir) 'edgeupdate-policy-written.json'
+        if (Test-Path -LiteralPath $recF) {
+            $noteEdgeUpd = '当前已停用 WebView2 自动更新（面板写入的政策值）。如需恢复微软官方更新，运行：EdgePanel.exe -RunOnce EdgeUpdateRestore'
+        }
+    } catch { }
+    $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Note $noteEdgeUpd -Modes $modes -DefaultMode $defMode
     $dlg = $bd.Dialog; $y = $bd.NextY; $w = $bd.W
     $rbIndependent = $bd.Modes['independent']; $rbLinked = $bd.Modes['linked']; $rbInbox = $bd.Modes['inbox']
 
@@ -4700,7 +4639,12 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         $script:latestInfo = [pscustomobject]@{ version = $env:EP_UPDATE_VERSION; download_url = $env:EP_UPDATE_URL }
     }
     $dry = ($env:EP_UPDATEDRY -eq '1')
-    if (-not $script:latestInfo -and -not $ForceInbox) { Write-Log '请先点「检查更新」' 'warn'; return }
+    if (-not $script:latestInfo -and -not $ForceInbox) {
+        # 没拿到线上版本（多半是启动时没网/代理没开）：先自动同步查一次再接续，别让用户点两遍
+        Write-Log '还没拿到线上版本，先自动检查一次…'
+        try { Invoke-CheckSync } catch { Write-Log ('自动检查失败：' + $_.Exception.Message) 'warn' }
+        if (-not $script:latestInfo) { Write-Log '仍拿不到线上版本：请检查网络/代理后点「检查更新」重试' 'warn'; return }
+    }
     $target = if ($ForceInbox) { $null } else { $script:latestInfo }
     $local = Get-LocalVersion
     # 首次部署判定：后面「弹什么」与「收尾日志口径」都用它，所以提到这里定义（RunOnce 会跳过弹窗块）
@@ -4717,61 +4661,55 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
             return
         }
     }
-    # ── 存储模式选择（决定本次下载/部署的目标版本：三合一下 inbox.ver，其它模式下载最新 Stable）──
-    $storageMode = 'linked'
+    # ── 目标版本与存储模式：**更新不再弹「三档选择框」** ──
+    # 2026-12-02 收口：部署/更新只负责"装/升 Edge"，模式切换全部收口到主界面「存储模式 · 切换」。
+    # 这样砍掉了 C/D 盘条件迷宫（Resolve-UpdateModePlan 的 Picker 分支 + Show-UpdateOptionsDialog 130 行 + 5 个透传参数）。
+    # 模式来源用**磁盘实测**（Get-EdgeStorageMode）而非 storage-mode.json —— 配置会过时（多包并存、
+    # 手动改动、恢复完整包后都会串味）；unknown 一律兜底 independent（最保守、不动系统）。
+    $storageMode = 'independent'
     if (-not $RunOnce) {
         $bkKeepTxt = try { [string](Normalize-Keep (Get-BackupCfg).keep) } catch { '3' }
         $noteBk = if ($isFresh) { '' } else { ('更新前会自动备份用户数据（按保留份数 ' + $bkKeepTxt + ' 份清理更早的备份包）。') }
-        # 三档可用性统一由 Get-StorageModeState 判定（v1.4.5 清理）：这里不再另写一份，
-        # 否则改规则时很容易只改一边 —— B4「更新弹窗仍按 isAdmin 置灰」就是这么漏的。
-        # -WithUpdate：本弹窗会下载到目标版本，所以「便携版更低 / 空包根」都算可选用。
         $stS = Get-StorageModeState -WithUpdate
-        $inboxVer    = $stS.InboxVer
-        $inboxUsable = $stS.CanInbox
-        $inboxWhy    = $stS.InboxWhy
-        $linkedUsable = $stS.CanLinked
-        $linkedWhy    = $stS.LinkedWhy
-        $uacNote      = $stS.UacNote
-        $isAdmin      = $stS.IsAdmin
-        $pkg0 = $null
-        $lastStorage = Get-StorageCfg
-        $stableShown = if ($target) { $target.version } else { $inboxVer }
-        if ($ForceInbox -and $inboxVer -and $inboxUsable) {
+        $inboxVer = $stS.InboxVer
+        if ($ForceInbox -and $inboxVer -and $stS.CanInbox) {
             $pkg0 = Resolve-EdgePackageByVersion -Version $inboxVer
             if ($pkg0.ok) { $target = [pscustomobject]@{ version = $inboxVer; download_url = $pkg0.url } }
             else { Write-Log ('重新对齐所需的上游包取不到（' + $pkg0.reason + '）') 'err'; return }
         }
-        # 首次部署 vs 已安装，决定"弹选择框"还是"弹二次确认"（规则集中在 Resolve-UpdateModePlan）
-        $plan = Resolve-UpdateModePlan -State $stS -Fresh:$isFresh -LastMode $lastStorage.mode
-        if (-not $plan.Picker) {
-            # 首次部署 + 只有一档可选（跨卷 → 只能独立）：不弹模式选择，改弹「是否在此目录部署」的二次确认。
-            # 用户原话（2026-12-01）："目录我都切到 D 盘了，此时只能进行默认，完全不应该弹这个弹窗，
-            # 而是应该弹那个二次确认的才对"。
-            $storageMode = $plan.Mode
-            $verTxt = if ($target -and $target.version) { [string]$target.version } else { '最新正式版' }
-            $pkgVolTxt = try { [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($pkgRoot)) } catch { '' }
-            $sysVolTxt = try { [System.IO.Path]::GetPathRoot($env:SystemRoot) } catch { '' }
-            $msgDeploy = '目标目录：' + $pkgRoot + "`r`n" +
-                         '目标版本：' + $verTxt + "`r`n" +
-                         '存储模式：独立（便携包自带完整运行时，约 1.08 GB）' + "`r`n`r`n" +
-                          '说明：当前在 ' + $pkgVolTxt + '，与系统盘 ' + $sysVolTxt + ' 不同卷，无法使用「二合一」；' +
-                          '本次按「独立」部署。部署完成后可在「存储模式」里查看当前可用档位（二合一需与系统盘同卷）。' + "`r`n`r`n" +
-                         '现在开始下载并部署吗？'
-            if (-not (Show-DialogAsk '在此目录部署便携 Edge？' $msgDeploy '开始部署' '取消')) {
-                Write-Log '已取消部署'
-                return
-            }
-            Write-Log ('部署确认：' + $pkgRoot + ' / ' + $verTxt + ' / 独立')
-        } else {
-            $opt = Show-UpdateOptionsDialog -CurVer $local -StableVer $stableShown -InboxVer $inboxVer `
-                     -InboxUsable ($inboxUsable -and (($stS.SameVolume) -or (-not $isFresh))) `
-                     -InboxWhy $inboxWhy `
-                     -DefaultMode $plan.Mode `
-                     -WithSlimDefault $withSlim -Note $noteBk -LinkedUsable $linkedUsable -LinkedWhy $linkedWhy -UacNote $uacNote
-            if (-not $opt.Ok) { Write-Log '已取消更新'; return }
-            $storageMode = $opt.Mode
-            $withSlim = [bool]$opt.WithSlim
+        $curModeNow = if ($script:noPackage) { 'independent' } else { Get-EdgeStorageMode -EdgeDir $edgeRoot }
+        if ($curModeNow -notin @('independent', 'linked', 'inbox')) {
+            Write-Log ('存储模式判定为 ' + $curModeNow + '，按「独立」处理（最保守，不动系统文件）') 'warn'
+            $curModeNow = 'independent'
         }
+        $storageMode = $curModeNow
+
+        # 三合一：目标版本必须锁定 inbox 版本（否则会变成"便携版最新 + 链接仍指旧版"的混版）
+        $verTxt = if ($storageMode -eq 'inbox' -and $inboxVer) { $inboxVer }
+                  elseif ($target -and $target.version) { [string]$target.version }
+                  else { '最新正式版' }
+        $modeLabel = Get-StorageModeLabel $storageMode
+        $sizeTxt = switch ($storageMode) {
+            'inbox'       { '约 26 MB（与系统自带组件共用文件）' }
+            'linked'      { '约 566 MB（与系统 WebView2 共用文件）' }
+            default       { '约 1.08 GB（便携包自带完整运行时）' }
+        }
+        $actTxt = if ($isFresh) { '部署' } else { '更新' }
+        $msgMain = '目标目录：' + $pkgRoot + "`r`n" +
+                   '目标版本：' + $verTxt + "`r`n" +
+                   '存储模式：' + $modeLabel + '（沿用当前；要换档请点主界面「存储模式 · 切换」）' + "`r`n" +
+                   '预计占用：' + $sizeTxt + "`r`n"
+        if ($noteBk) { $msgMain += "`r`n" + $noteBk + "`r`n" }
+        if ($withSlim) { $msgMain += "`r`n完成后会执行瘦身（删语言包等可再下的文件）。" + "`r`n" }
+        if ($storageMode -eq 'independent') {
+            $msgMain += "`r`n提示：如需与系统 WebView2 共用运行时、省约 500 MB，装完后可点「存储模式 · 切换」。" + "`r`n"
+        }
+        $msgMain += "`r`n现在开始下载并" + $actTxt + "吗？"
+        if (-not (Show-DialogAsk ('在此目录' + $actTxt + '便携 Edge？') $msgMain ('开始' + $actTxt) '取消')) {
+            Write-Log ('已取消' + $actTxt)
+            return
+        }
+        Write-Log ($actTxt + '确认：' + $pkgRoot + ' / ' + $verTxt + ' / ' + $modeLabel)
 
         if ($storageMode -eq 'inbox') {
             # ── 待办 #10：本地已经是 inbox 版本时，别再去下载同版本重装一遍 ──
@@ -5693,7 +5631,7 @@ $form.Add_Shown({
                     }
                 }
             }
-            Prompt-IfEdgeRunning
+            Prompt-IfEdgeRunning -LogOnly   # 启动只记日志，不打断（真正需要关时再问）
             # AppContainer 权限：静默补齐失败时强提醒（每次启动都提醒，直到修好）。
             # 放在 Prompt-IfEdgeRunning 之后，且本次启动已弹过框就跳过 —— 避免连着弹两个模态框。
             if (-not $script:startupModalShown -and $form.Enabled -and
@@ -5849,15 +5787,18 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             if (-not $rb.ok) { Write-Log ('恢复失败：' + $rb.reason) 'err' }
         }
         'ModeState' {
-            # 自测/排障用：把三档可用性判定 + 「更新并瘦身」的弹窗决策打出来（不建 UI、不下载）。
-            # 空包根场景靠它验证 -WithUpdate 是否真的生效（回归场景 empty-deploy / fresh-crossvol 用）。
+            # 自测/排障用：把三档可用性 + 「更新将沿用哪个模式」打出来（不建 UI、不下载）。
+            # v1.4.11 起更新不再弹三档框，所以这里报的是「磁盘实测继承 + unknown 兜底独立」的结果。
             $stMS = Get-StorageModeState -WithUpdate
-            $freshMS = $script:noPackage
-            $planMS = Resolve-UpdateModePlan -State $stMS -Fresh:$freshMS -LastMode 'linked'
             Write-Log ('模式状态：noPackage=' + [bool]$script:noPackage + ' Mode=' + $stMS.Mode +
                         ' CanLinked=' + [bool]$stMS.CanLinked + ' CanInbox=' + [bool]$stMS.CanInbox +
                         ' 同卷=' + [bool]$stMS.SameVolume + ' UacNote=' + [bool]$stMS.UacNote) 'ok'
-            Write-Log ('部署计划：Fresh=' + [bool]$freshMS + ' Picker=' + [bool]$planMS.Picker + ' Mode=' + $planMS.Mode + ' Available=' + (@($planMS.Available) -join ',')) 'ok'
+            $updMode = 'independent'
+            if (-not $script:noPackage -and $pkgRoot) {
+                $updMode = Get-EdgeStorageMode -EdgeDir (Join-Path $pkgRoot 'Edge')
+                if ($updMode -notin @('independent', 'linked', 'inbox')) { $updMode = 'independent' }
+            }
+            Write-Log ('更新模式：' + $updMode + '（磁盘实测；空包根或 unknown 一律按独立）') 'ok'
         }
         'StorageMode' {
             # 调试用入口（生产路径走 StorageRaise 快速通道）。**失败必须让退出码非 0**：
@@ -5865,20 +5806,6 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             # 接着引导用户删掉唯一可用的旧运行时，等于把机器弄成没有 WebView2（2026-12-01 评审抓到的实锤）。
             $okSm = Invoke-StorageModeApply -Mode ([string]$env:EP_STORAGE_MODE)
             if (-not $okSm) { $script:runOnceFail = $true }
-        }
-        'UpdateDialogSmoke' {
-            # 自测：构造「更新选项」弹窗 → 1.5 秒后自动关掉 → 记录构造结果（不点任何业务按钮）
-            $t3 = New-Object System.Windows.Forms.Timer
-            $t3.Interval = 1500
-            $t3.Add_Tick({ $t3.Stop(); foreach ($f3 in @([System.Windows.Forms.Application]::OpenForms)) { try { $f3.Close() } catch { } } })
-            $t3.Start()
-            try {
-                $smokeLinked = -not ($env:EP_SMOKE_LINKED -eq '0')
-                $r3 = Show-UpdateOptionsDialog -CurVer '158.0.4370.45' -StableVer '999.0.0.1' -InboxVer (Get-InboxVersion) -InboxUsable $false -InboxWhy '自测：三合一不可用示例' -DefaultMode 'linked' -WithSlimDefault $true -Note '自测备注：更新前会备份' -LinkedUsable $smokeLinked -LinkedWhy '自测：二合一跨卷不可用示例' -UacNote '（执行时将弹一次 UAC）' -AlwaysShow
-                Write-Log ('更新弹窗冒烟：构造成功 Mode=' + $r3.Mode + ' WithSlim=' + $r3.WithSlim + ' LinkedUsable=' + $smokeLinked) 'ok'
-            } catch {
-                Write-Log ('更新弹窗冒烟失败：' + $_.Exception.Message) 'err'
-            } finally { try { $t3.Stop(); $t3.Dispose() } catch { } }
         }
         'StorageDialogSmoke' {
             # 自测：构造「切换存储模式」弹窗 → 自动关掉 → 记录构造结果（不点任何业务按钮）

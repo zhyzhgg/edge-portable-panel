@@ -334,14 +334,16 @@ function Invoke-EdgeInboxAlign {
 }
 
 function Get-RuntimeRelList {
-    <# WebView2 运行时的 29 个文件（与 webview2-lite 的 build\profiles\lite.json 保持一致；<ver> 为版本占位） #>
+    <# WebView2 运行时的 28 个文件（与 webview2-lite 的 build\profiles\lite.json 保持一致；<ver> 为版本占位）
+       2026-12-02：删 onnxruntime.dll —— 上游 Lite 作者已裁（AI 表单退化为规则识别），
+       兄弟仓库 lite.json 已同步为 28 条；面板不跟会让 build.ps1 的清单一致性校验直接报错。 #>
     return @(
         '<ver>.manifest', 'd3dcompiler_47.dll', 'dual_engine_adapter_x64.dll', 'dxcompiler.dll',
         'EBWebView\x64\EmbeddedBrowserWebView.dll', 'EBWebView\x86\EmbeddedBrowserWebView.dll',
         'ffmpeg.dll', 'icudtl.dat', 'learning_tools.dll',
         'Locales\en-US.pak', 'Locales\zh-CN.pak', 'Locales\zh-TW.pak',
         'msedge.dll', 'msedge_100_percent.pak', 'msedge_200_percent.pak', 'msedge_elf.dll',
-        'msedgewebview2.exe', 'mspdf.dll', 'oneauth.dll', 'onnxruntime.dll', 'prefs_enclave_x64.dll',
+        'msedgewebview2.exe', 'mspdf.dll', 'oneauth.dll', 'prefs_enclave_x64.dll',
         'resources.pak', 'v8_context_snapshot.bin', 'vcruntime140.dll', 'vcruntime140_1.dll',
         'vk_swiftshader.dll', 'vk_swiftshader_icd.json', 'vulkan-1.dll', 'webview2_integration.dll'
     )

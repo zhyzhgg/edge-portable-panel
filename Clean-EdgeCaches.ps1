@@ -96,7 +96,9 @@ $targets = @(
     @{ Rel = 'Data\Default\discounts_db';                Note = '优惠券数据库' }
     @{ Rel = 'Data\Default\EdgeCoupons';                 Note = 'Edge 优惠券数据' }
     @{ Rel = 'Data\Default\parcel_tracking_db';          Note = '包裹跟踪数据' }
-    @{ Rel = 'Data\Default\Edge Wallet';                 Note = '钱包数据（可能含银行卡/地址）' }
+    # 2026-12-02 移出：`Data\Default\Edge Wallet` —— 本脚本头承诺"绝不碰用户数据"，
+    # 而钱包目录可能含银行卡/地址/会员卡（注释自己都写了"可能含银行卡/地址"），属自相矛盾。
+    # 已在下方"故意不列入"区登记原因。
 
     # —— WebView2（微软账号登录弹窗用）的图形缓存（.230 实测 5.6 MB）——
     @{ Rel = 'Data\OneAuth\WebView2\EBWebView\GrShaderCache';    Note = 'MSA 登录弹窗 WebView2 的着色器缓存' }
@@ -108,6 +110,8 @@ $targets = @(
     @{ Rel = 'Data\Default\*_diagnostic.log*';                   Note = '设置与收藏夹同步诊断日志（纯文本，可安全重建）' }
 )
 # 故意不列入（有副作用 / 含状态，删了会重新弹提示、重新下载或丢配置）：
+#   Data\Default\Edge Wallet               钱包数据（可能含银行卡/地址/会员卡）—— 2026-12-02 从清理清单移出：
+#                                          本脚本承诺"绝不碰用户数据"，而钱包里是用户真实数据，不是可再生缓存
 #   Data\Crashpad\metadata / settings.dat 留着；只清 reports/attachments/pending（崩溃后才会有大文件，平时 0 字节）
 #   Data\Safe Browsing / SmartScreen       安全防护本地库；删了会重新下载且期间校验降级
 #   Data\Default\Safe Browsing Network     同上
@@ -355,7 +359,14 @@ foreach ($t in $targets) {
     $full = Join-Path $Root $t.Rel
     $hits = @()
     if ($t.Rel -match '[*?]') {
-        $hits = @(Get-Item -Path $full -Force -ErrorAction SilentlyContinue)      # 通配目标（诊断日志）
+        # 通配目标（诊断日志）：**不能**用 Get-Item -Path —— 便携包放在含方括号的路径（如 D:\Tools\[Edge]\）时，
+        # -Path 会把 [Edge] 当通配字符集解析，永远匹配不到（2026-12-02 实测：-Path 命中 0，下面写法命中 1）。
+        # 正确做法：父目录用 -LiteralPath 定位，文件名用 -Filter 匹配。
+        $hitDir = Split-Path $full -Parent
+        $hitLeaf = Split-Path $full -Leaf
+        if (Test-Path -LiteralPath $hitDir) {
+            $hits = @(Get-ChildItem -LiteralPath $hitDir -Filter $hitLeaf -Force -ErrorAction SilentlyContinue)
+        }
     } elseif (Test-Path -LiteralPath $full) {
         $hits = @(Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue)
     }
@@ -415,8 +426,18 @@ foreach ($p in $plan | Where-Object { $_.State -eq '可清' }) {
         if ($p.Full.StartsWith($data + '\', [System.StringComparison]::OrdinalIgnoreCase)) { $freedInData += $sizeNow }
         Write-Host ("  [OK]   " + $p.Rel + "  (-" + $sizeNow + " MB)") -ForegroundColor Green
     } catch {
+        # 部分删除失败：目录可能已删掉 99%、只剩一个被占用的文件，此时 Remove-Item -Recurse 直接抛异常，
+        # 若不在 catch 里重算，$freed 会一字节都不加 → "释放 0 MB"的假象（2026-12-02 评审指出）。
+        $remain = Get-DirSizeMB $p.Full
+        $partial = [math]::Round([math]::Max(0, $sizeNow - $remain), 1)
+        $freed += $partial
+        if ($p.Full.StartsWith($data + '\', [System.StringComparison]::OrdinalIgnoreCase)) { $freedInData += $partial }
         $failed += [pscustomobject]@{ Rel = $p.Rel; Error = $_.Exception.Message }
-        Write-Host ("  [跳过] " + $p.Rel + "  " + $_.Exception.Message) -ForegroundColor Yellow
+        if ($partial -gt 0) {
+            Write-Host ("  [部分] " + $p.Rel + "  (-" + $partial + " MB，仍有文件被占用)") -ForegroundColor Yellow
+        } else {
+            Write-Host ("  [跳过] " + $p.Rel + "  " + $_.Exception.Message) -ForegroundColor Yellow
+        }
     }
 }
 

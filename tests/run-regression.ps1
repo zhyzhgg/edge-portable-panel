@@ -227,7 +227,8 @@ function Test-ScenarioSlim {
     Assert-NoPath $sc 'PWA launcher 已删' (Join-Path $ver 'msedge_pwa_launcher.exe')
     Assert-NoPath $sc 'Installer 目录已删' (Join-Path $ver 'Installer')
     Assert-NoPath $sc 'PdfPreview 目录已删' (Join-Path $ver 'PdfPreview')
-    Assert-NoPath $sc '通配 *.sig 已删' (Join-Path $ver 'leftover.sig')
+    # 2026-12-02：*.sig 规则已移除（本机根层 0 个、官方未瘦身运行时也 0 个 → 空转；且个别策略下 VMP 会校验宿主签名）
+    Assert-Path $sc '通配 *.sig 不再被删（规则已移除，避免误伤 VMP 签名）' (Join-Path $ver 'leftover.sig')
     Assert-NoPath $sc 'identity_proxy 里的 copilot 包已删' (Join-Path $ver 'identity_proxy\msedgecopilot_8wekyb3d8bbwe.msixbundle')
     Assert-Path $sc 'msedge.dll 保留' (Join-Path $ver 'msedge.dll')
     # 2026-12-01：msedgewebview2.exe 是系统 WebView2 的宿主 exe，删了就没法切回「二合一」，改为保护
@@ -405,8 +406,9 @@ function Test-ScenarioEmptyDeployMode {
     Assert-True $sc '空包根模式标为 none（不是 unknown）' ($r.Log -match 'Mode=none') ''
 }
 function Test-ScenarioFreshCrossVolume {
-    # 首次部署 + 跨卷（包根在 D:、系统在 C:）：不该弹"选存储模式"，而应直接按「独立」并弹二次确认。
-    # 判据取自 -RunOnce ModeState 打出的"部署计划"行（不建 UI、不联网）。
+    # 首次部署 + 跨卷（包根在 D:、系统在 C:）：v1.4.11 起更新不再弹"选存储模式"，
+    # 一律按"磁盘实测继承 + 空包根/unknown 兜底独立"处理；模式切换全部收口到「存储模式 · 切换」。
+    # 判据取自 -RunOnce ModeState 打出的"更新模式"行（不建 UI、不联网）。
     $sc = 'fresh-crossvol'
     if (-not (Test-Path -LiteralPath 'D:\')) {
         Assert-True $sc '跳过：本机没有 D 盘' $true ''
@@ -418,9 +420,9 @@ function Test-ScenarioFreshCrossVolume {
     $rt = Join-Path $workRoot 'crossvol\rt'
     $r = Invoke-Panel 'ModeState' $base $rt
     Assert-True $sc 'ModeState 退出码=0' ($r.Code -eq 0) ('实际 ' + $r.Code)
-    Assert-True $sc '首次部署 + 跨卷 → 二合一不可用' ($r.Log -match 'CanLinked=False') ''
-    Assert-True $sc '首次部署 + 跨卷 → 不弹模式选择（Picker=False）' ($r.Log -match 'Picker=False') ''
-    Assert-True $sc '首次部署 + 跨卷 → 直接走独立' ($r.Log -match '部署计划：.*Mode=independent') ''
+    Assert-True $sc '跨卷 → 二合一不可用' ($r.Log -match 'CanLinked=False') ''
+    Assert-True $sc '空包根 + 跨卷 → 更新按独立处理（不再有 Picker 概念）' ($r.Log -match '更新模式：independent') ''
+    Assert-True $sc '日志不再出现已废弃的"部署计划"行' (-not ($r.Log -match '部署计划')) ''
     Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
 }
 function Test-ScenarioRefresh {
