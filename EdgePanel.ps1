@@ -8,7 +8,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.8'
+$script:panelVersion = '1.4.9'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -4220,15 +4220,17 @@ function Show-RuntimeCleanupDialog {
         顺序是「先建后删」：调用到这一步时新版本目录已建好、pv 已指向它，删旧版才是安全的。
         不跑官方卸载器、不动 System32/WinSxS、不用 IFEO、不写 Deny ACL。
       .OUTPUTS
-        @{ Ok; CleanOld; BlockUpdate; OldDirs; OldMB; Hosts }
+        @{ Ok; CleanOld; BlockUpdate; Global; OldDirs; OldMB; Hosts }
     #>
-    param([Parameter(Mandatory)][string]$KeepVersion, [switch]$BeforeBuild)
+    param([Parameter(Mandatory)][string]$KeepVersion, [switch]$BeforeBuild, [switch]$AlwaysShow)
     $oldDirs = @(Get-RuntimeVersionDirs | Where-Object { $_.Name -ne $KeepVersion })
     $oldMB = 0.0
     foreach ($d in $oldDirs) { $oldMB += $d.SizeMB }
     $hosts = @(Get-WebView2Hosts)
-    $res = @{ Ok = $false; CleanOld = $false; BlockUpdate = $false; OldDirs = $oldDirs; OldMB = [math]::Round($oldMB, 1); Hosts = $hosts }
-    if ($RunOnce -or -not $form -or $form.IsDisposed) { return $res }
+    $res = @{ Ok = $false; CleanOld = $false; BlockUpdate = $false; Global = $false; OldDirs = $oldDirs; OldMB = [math]::Round($oldMB, 1); Hosts = $hosts }
+    # -AlwaysShow：仅自测用 —— 让 -RunOnce 下也真正构造弹窗（否则冒烟只是走了早退分支，等于没测）
+    if ($RunOnce -and -not $AlwaysShow) { return $res }
+    if (-not $form -or $form.IsDisposed) { return $res }
 
     $w = S 560; $pad = S 18; $inner = $w - 2 * $pad
     $dlgTitle = if ($BeforeBuild) { '三合一收尾选项（可选）' } else { '三合一已建成，接着清理？' }
@@ -4323,10 +4325,38 @@ function Show-RuntimeCleanupDialog {
     $dlg.Controls.Add($lnkBlock)
     $y += $hBlock + (S 8)
 
+    # ③ 强效全局停更（显式、默认关）：连系统自带 Edge 的自动更新一起停
+    $chkGlobal = New-Object System.Windows.Forms.CheckBox
+    $chkGlobal.Text = ''
+    $chkGlobal.AutoSize = $false
+    $chkGlobal.CheckAlign = 'MiddleCenter'
+    $chkGlobal.Size = New-Object System.Drawing.Size((S 20), (S 24))
+    $chkGlobal.Checked = $false
+    $chkGlobal.Enabled = [bool]$chkBlock.Checked
+    $chkGlobal.Location = New-Object System.Drawing.Point(($pad + (S 2)), $y)
+    $dlg.Controls.Add($chkGlobal)
+    $tGlobal = '强效模式：连系统自带 Edge 的自动更新一起停（会写全局政策 UpdateDefault=0 与 AutoUpdateCheckPeriodMinutes=0；系统 Edge 将不再收到安全更新，仅建议"只用便携 Edge"的机器开启）'
+    $hGlobal = Get-TextHeight $tGlobal $fontSmall ($inner - (S 30))
+    $lnkGlobal = New-Object System.Windows.Forms.Label
+    $lnkGlobal.AutoSize = $false
+    $lnkGlobal.TextAlign = 'MiddleLeft'
+    $lnkGlobal.Font = $fontSmall
+    $lnkGlobal.ForeColor = $clrMuted
+    $lnkGlobal.Text = $tGlobal
+    $lnkGlobal.Location = New-Object System.Drawing.Point(($pad + (S 22)), $y)
+    $lnkGlobal.Size = New-Object System.Drawing.Size(($inner - (S 22)), $hGlobal)
+    $lnkGlobal.Add_Click({ if ($chkGlobal.Enabled) { $chkGlobal.Checked = -not $chkGlobal.Checked } })
+    $dlg.Controls.Add($lnkGlobal)
+    # 取消"防重装"时强效模式一并失效（不能出现"没开防重装却写了全局政策"）
+    $chkBlock.Add_CheckedChanged({ $chkGlobal.Enabled = [bool]$chkBlock.Checked; if (-not $chkBlock.Checked) { $chkGlobal.Checked = $false } })
+    $y += $hGlobal + (S 8)
+
     [void](Add-DialogFooter $dlg $w ($y + (S 4)) '执行' 'primary' '跳过')
     $r = $dlg.ShowDialog($form)
     $res.CleanOld = [bool]$chkOld.Checked
     $res.BlockUpdate = [bool]$chkBlock.Checked
+    $res.Global = ([bool]$chkBlock.Checked -and [bool]$chkGlobal.Checked)
+    $res.Size = ([string]$dlg.ClientSize.Width + 'x' + [string]$dlg.ClientSize.Height)
     try { $dlg.Dispose() } catch { }
     $res.Ok = ($r -eq 'OK')
     return $res
@@ -4344,6 +4374,7 @@ function Invoke-StorageModeApply {
         [string]$KeepVersion = '',
         [switch]$CleanOld,
         [switch]$BlockUpdate,
+        [switch]$BlockGlobal,
         [System.Collections.ArrayList]$Steps = $null
     )
     $step = { param([string]$t) if ($null -ne $Steps) { [void]$Steps.Add($t) } }
@@ -4435,7 +4466,7 @@ function Invoke-StorageModeApply {
         }
     }
     if ($BlockUpdate) {
-        $bl = Set-EdgeUpdateBlocked
+        $bl = Set-EdgeUpdateBlocked -Global:([bool]$BlockGlobal)
         $policyTxt = if (@($bl.policy).Count -gt 0) { '、政策值 ' + @($bl.policy).Count + ' 项' } else { '' }
         if ($bl.ok) {
             Write-Log ('已禁用 EdgeUpdate：计划任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个' + $policyTxt + '（防系统装回完整版）') 'ok'
@@ -4490,6 +4521,7 @@ function Invoke-StorageModeChild {
         keepVersion = $ver
         cleanOld    = [bool]$Opt.CleanOld
         blockUpdate = [bool]$Opt.BlockUpdate
+        blockGlobal = [bool]$Opt.BlockGlobal
         runtimeDir  = $(if ($env:EP_RUNTIME) { [string]$env:EP_RUNTIME } else { '' })
         resultFile  = $resFile
         requestedAt = (Get-Date).ToString('o')
@@ -4582,6 +4614,7 @@ function Invoke-SwitchStorageMode([string]$Mode) {
         if ($co.Ok) {
             $opt.CleanOld = [bool]$co.CleanOld
             $opt.BlockUpdate = [bool]$co.BlockUpdate
+            $opt.BlockGlobal = [bool]$co.Global
         }
     }
     $r = Invoke-StorageModeChild -Mode $Mode -Opt $opt
@@ -4617,11 +4650,11 @@ function Invoke-StorageRaiseFromFile {
     }
     Write-Log ('存储模式子进程启动：' + $res.mode + '；包根 ' + [string]$req.pkgRoot +
                $(if ($req.cleanOld) { '；将清理旧运行时' } else { '' }) +
-               $(if ($req.blockUpdate) { '；将禁用 EdgeUpdate' } else { '' }))
+               $(if ($req.blockUpdate) { '；将禁用 EdgeUpdate' + $(if ($req.blockGlobal) { '（含系统 Edge 的全局停更）' } else { '' }) } else { '' }))
     try {
         $okApply = Invoke-StorageModeApply -Mode ([string]$req.mode) -PkgRoot ([string]$req.pkgRoot) `
                         -KeepVersion ([string]$req.keepVersion) `
-                        -CleanOld:([bool]$req.cleanOld) -BlockUpdate:([bool]$req.blockUpdate) -Steps $steps
+                        -CleanOld:([bool]$req.cleanOld) -BlockUpdate:([bool]$req.blockUpdate) -BlockGlobal:([bool]$req.blockGlobal) -Steps $steps
         $res.ok = [bool]$okApply
         if (-not $okApply) { $res.reason = '模式切换未完成（详见日志）' }
     } catch {
@@ -4649,6 +4682,7 @@ function Invoke-InboxAlignNoDownload([string]$Version, [string]$Why) {
         if ($co.Ok) {
             $opt.CleanOld = [bool]$co.CleanOld
             $opt.BlockUpdate = [bool]$co.BlockUpdate
+            $opt.BlockGlobal = [bool]$co.Global
         }
     }
     $r = Invoke-StorageModeChild -Mode 'inbox' -Opt $opt -KeepVersion $Version
@@ -5082,6 +5116,7 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                     if ($co.Ok) {
                         $optS.CleanOld = [bool]$co.CleanOld
                         $optS.BlockUpdate = [bool]$co.BlockUpdate
+                        $optS.BlockGlobal = [bool]$co.Global
                     }
                 }
                 try {
@@ -5872,8 +5907,8 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             try {
                 $keepV = Get-LocalVersion
                 if (-not $keepV) { $keepV = '0.0.0.0' }
-                $r5 = Show-RuntimeCleanupDialog -KeepVersion $keepV -BeforeBuild:($env:EP_SMOKE_BEFORE -eq '1')
-                Write-Log ('清理弹窗冒烟：构造成功 Ok=' + $r5.Ok + ' 旧目录=' + @($r5.OldDirs).Count + ' 旧体积=' + $r5.OldMB + ' MB') 'ok'
+                $r5 = Show-RuntimeCleanupDialog -KeepVersion $keepV -BeforeBuild:($env:EP_SMOKE_BEFORE -eq '1') -AlwaysShow
+                Write-Log ('清理弹窗冒烟：构造成功 Ok=' + $r5.Ok + ' 旧目录=' + @($r5.OldDirs).Count + ' 旧体积=' + $r5.OldMB + ' MB 防重装=' + [bool]$r5.BlockUpdate + ' 强效=' + [bool]$r5.Global + ' 尺寸=' + [string]$r5.Size) 'ok'
             } catch {
                 Write-Log ('清理弹窗冒烟失败：' + $_.Exception.Message) 'err'
             } finally { try { $t5.Stop(); $t5.Dispose() } catch { } }

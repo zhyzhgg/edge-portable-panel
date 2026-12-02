@@ -800,6 +800,14 @@ if (Want 'wire') {
     Assert-True 'wire' '瘦身跟进 Lite 版：删除 ONNX 推理库 onnxruntime.dll' ($tuneSrc -match "onnxruntime\.dll")
     Assert-True 'wire' '恢复只删本面板写过的值（有写入记录才动手）' `
         (($ibSrc -match 'edgeupdate-policy-written\.json') -and ($ibSrc -match '没有找到本面板的写入记录'))
+    Assert-True 'wire' '强效全局停更是显式开关（-Global 才写那两个全局值）' `
+        (($ibSrc -match '\[switch\]\$Global') -and ($ibSrc -match 'if \(\$Global\) \{') -and ($ibSrc -match 'UpdateDefault'))
+    Assert-True 'wire' '强效勾选默认关，且取消防重装时一并失效' `
+        (($epSrc -match '\$chkGlobal\.Checked = \$false') -and ($epSrc -match '\$chkBlock\.Add_CheckedChanged'))
+    Assert-True 'wire' '强效选项经子进程 JSON 传到执行体（blockGlobal → -BlockGlobal）' `
+        (($epSrc -match 'blockGlobal = \[bool\]\$Opt\.BlockGlobal') -and ($epSrc -match '-BlockGlobal:\(\[bool\]\$req\.blockGlobal\)'))
+    Assert-True 'wire' '收尾弹窗有 -AlwaysShow，且冒烟真的构造（不再只走早退分支）' `
+        (($epSrc -match '\[switch\]\$BeforeBuild, \[switch\]\$AlwaysShow') -and ($epSrc -match 'Show-RuntimeCleanupDialog -KeepVersion \$keepV.*-AlwaysShow'))
     Assert-True 'wire' '-Restore -WhatIf 用只读句柄（无管理员也能列出）' `
         ($ibSrc -match 'OpenSubKey\(\$policyPath, \(-not \$WhatIf\)\)')
     Assert-True 'wire' '-Restore -WhatIf 只列不删（WhatIf 分支在 DeleteValue 之前）' `

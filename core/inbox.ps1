@@ -970,16 +970,24 @@ function Set-EdgeUpdateBlocked {
         L2 调度层（兜底）—— 禁用 MicrosoftEdgeUpdateTask* 计划任务、edgeupdate/edgeupdatem 服务。
         L3 只读排查 —— Commands 钩子 / Active Setup 桩 / Uninstall 登记项，**只记日志不改**。
 
-        -Restore：**只删 L1 写的那两个值**（绝不整键删除，本机可能原本就有别人配的政策），
+        -Global（强效模式，**必须显式开启、默认关**）：额外写全局两个值
+              UpdateDefault = 0
+              AutoUpdateCheckPeriodMinutes = 0
+          作用：连 EdgeUpdate 自身的周期检查一起休眠，并堵死"未来新增组件被顺带装回来"。
+          代价：**系统自带 Edge 也不再自动更新**（含安全更新）。只给"只用便携 Edge"的机器用。
+          为什么要提供它：L2 的任务/服务会被 Edge 自身升级重建（用户直觉对），而 L1 政策层是
+          管理员领地、EdgeUpdate 只读不写 —— 两层强度不同，所以做成显式开关而不是默认行为。
+
+        -Restore：**只删写入记录里记过的值**（绝不整键删除，本机可能原本就有别人配的政策），
                   不动同键下的其它值，也不动任务与服务（恢复后微软官方更新自然恢复）。
         需要管理员；-WhatIf 只列出计划、不写任何东西。
       .OUTPUTS
-        ok / reason / tasks / services / policy / backup / restored / residuals
+        ok / reason / tasks / services / policy / backup / restored / residuals / global
     #>
-    param([switch]$WhatIf, [switch]$Restore)
+    param([switch]$WhatIf, [switch]$Restore, [switch]$Global)
     $res = [pscustomobject]@{
         ok = $false; reason = ''; tasks = @(); services = @()
-        policy = @(); backup = ''; restored = @(); residuals = @()
+        policy = @(); backup = ''; restored = @(); residuals = @(); global = [bool]$Global
     }
     if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; return $res }
 
@@ -989,6 +997,10 @@ function Set-EdgeUpdateBlocked {
         'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
         'Install{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     )
+    if ($Global) {
+        # 强效模式：连 EdgeUpdate 自身的周期检查一起停（会连带系统 Edge 停更，所以必须显式开启）
+        $policyNames += @('UpdateDefault', 'AutoUpdateCheckPeriodMinutes')
+    }
     $doneP = New-Object System.Collections.ArrayList
     if ($Restore) {
         # 只删**本面板自己写过**的值：从写入记录里取名单。没有记录就一律不动 ——
@@ -1110,7 +1122,11 @@ function Set-EdgeUpdateBlocked {
                     try {
                         foreach ($g in @('UpdateDefault', 'AutoUpdateCheckPeriodMinutes')) {
                             if ($null -ne $k.GetValue($g, $null)) {
-                                Write-Log ('注意：本机已存在全局停更值 ' + $g + '（非本面板写入，恢复时不会删除；它会让系统 Edge 也不更新）') 'warn'
+                                if ($Global) {
+                                    Write-Log ('强效模式：全局停更值 ' + $g + ' = 0（系统自带 Edge 也不会自动更新，可用 EdgeUpdateRestore 恢复）') 'warn'
+                                } else {
+                                    Write-Log ('注意：本机已存在全局停更值 ' + $g + '（非本面板写入，恢复时不会删除；它会让系统 Edge 也不更新）') 'warn'
+                                }
                             }
                         }
                     } finally { $k.Close() }
