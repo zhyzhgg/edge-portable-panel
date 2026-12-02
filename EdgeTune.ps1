@@ -54,7 +54,7 @@ $ErrorActionPreference = 'Stop'
 $scriptHome = if ($env:EP_APPDIR) { $env:EP_APPDIR } else { $PSScriptRoot }
 . (Join-Path $scriptHome '_Common.ps1')
 $flag = '--disable-component-update'
-$localesKeep = @('zh-CN.pak', 'en-US.pak')
+$localesKeep = @('zh-CN.pak', 'en-US.pak', 'zh-TW.pak')   # 繁体：跟随 Lite 版作者的选择（2026-12-02），981 KiB 换繁体系统正常显示
 
 $dirTargets = @(
     'VisualElements'
@@ -85,9 +85,15 @@ $fileTargets = @(
     # 158 起微软把渲染器拆成独立模块（~232 MB）；Edge-Lite 也裁它，本机 2026-11-20 手删后长期无异常。
     # 它不在 essentialRequired / essentialFeature 里，删掉不会触发缺件告警。
     'msedge_renderer.dll'
+    # 158.0.4370.45 起 Lite 版作者删除了 ONNX 推理库（约 11 MB）：AI 表单自动填充退化为规则识别，
+    # 浏览器本体不受影响。我们跟进同一取舍（2026-12-02）；系统侧那份不动，所以 WebView2 宿主应用无感。
+    # 注意：它仍在 29 文件共享清单里 —— 便携侧删掉后，二合一会把它当作目标侧独有的实体文件保留，不报错。
+    'onnxruntime.dll'
 )
 
 $globTargets = @(
+    # 新版 Edge 附带独立 Copilot 桌面应用目录（Lite 版作者已删除，2026-12-02 跟进）
+    @{ Dir = 'undocked_copilot'; Pattern = '*';        Recurse = $true }
     @{ Dir = '.';              Pattern = 'copilot_overlay_*.pak';   Recurse = $false }
     @{ Dir = '.';              Pattern = '*.sig';                  Recurse = $false }
     @{ Dir = 'identity_proxy'; Pattern = '*copilot*.msixbundle';   Recurse = $true }

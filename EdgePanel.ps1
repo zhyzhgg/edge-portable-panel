@@ -8,7 +8,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.7'
+$script:panelVersion = '1.4.8'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -4436,13 +4436,18 @@ function Invoke-StorageModeApply {
     }
     if ($BlockUpdate) {
         $bl = Set-EdgeUpdateBlocked
+        $policyTxt = if (@($bl.policy).Count -gt 0) { '、政策值 ' + @($bl.policy).Count + ' 项' } else { '' }
         if ($bl.ok) {
-            Write-Log ('已禁用 EdgeUpdate 计划任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个（防系统装回完整版）') 'ok'
-            & $step ('防重装：任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个')
+            Write-Log ('已禁用 EdgeUpdate：计划任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个' + $policyTxt + '（防系统装回完整版）') 'ok'
+            & $step ('防重装：任务 ' + (@($bl.tasks).Count) + ' 个、服务 ' + (@($bl.services).Count) + ' 个' + $policyTxt)
+            if ($bl.backup) { Write-Log ('政策备份：' + $bl.backup) 'ok' }
         } else {
             Write-Log ('防重装未生效：' + $bl.reason) 'warn'
             & $step ('防重装未生效：' + $bl.reason)
         }
+    } else {
+        # 未勾选防重装也要留一条只读排查结论（只记日志、不弹窗）：Commands 钩子 / Active Setup / Uninstall 残留
+        foreach ($r in @(Get-EdgeUpdateResiduals)) { Write-Log ('EdgeUpdate 残留项：[' + $r.Kind + '] ' + $r.Detail) 'warn' }
     }
     return $true
 }
@@ -5801,6 +5806,12 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
                 if ($riA.ok) { Write-Log ('运行时已重新对齐：' + $riA.linked + ' 个文件') 'ok' }
                 else { Write-Log ('运行时对齐失败（' + $riA.reason + '）') 'warn' }
             }
+        }
+        'EdgeUpdateRestore' {
+            # 恢复被「防重装」挡住的 EdgeUpdate：**只删面板自己写的那两个政策值**，不动任务/服务、不整键删除
+            $rb = Set-EdgeUpdateBlocked -Restore
+            Write-Log ('恢复结果：移除政策值 ' + (@($rb.restored).Count) + ' 项' + $(if (@($rb.restored).Count) { '（' + (@($rb.restored) -join '、') + '）' } else { '' })) 'ok'
+            if (-not $rb.ok) { Write-Log ('恢复失败：' + $rb.reason) 'err' }
         }
         'ModeState' {
             # 自测/排障用：把三档可用性判定 + 「更新并瘦身」的弹窗决策打出来（不建 UI、不下载）。

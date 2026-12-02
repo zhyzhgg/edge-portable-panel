@@ -552,6 +552,8 @@ if (Want 'storage') {
     Assert-Eq 'storage' '版本目录按版本升序' '111.0.0.1' $dirs[0].Name
     # v1.4.5 起删旧版前会读回注册表 pv：这里必须把 pv 注入成"要保留的版本"，否则会被闸门拒绝
     $env:EP_RUNTIME_PV = '222.0.0.2'
+    # v1.4.8 起删旧版前还要校验登记表 location 的归属：测试里的 AppDir 是临时目录，必须一并注入
+    $env:EP_RUNTIME_LOCATION = $appDir
     Assert-Eq 'storage' '-WhatIf 不删任何东西（removed 计数=2）' 2 (Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf).removed
     Assert-True 'storage' '-WhatIf 之后目录都还在' (@(Get-RuntimeVersionDirs -AppDir $appDir).Count -eq 3)
     # 非管理员：不给 -WhatIf 时必须明确拒绝，而不是静默空跑
@@ -585,6 +587,13 @@ if (Want 'storage') {
     $rEmpty = Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf
     Assert-True 'storage' 'pv 为空时也拒绝删除旧目录' (($rEmpty.ok -eq $false) -and ($rEmpty.reason -match '读不到')) ([string]$rEmpty.reason)
     $env:EP_RUNTIME_PV = '222.0.0.2'
+    # location 指向第三方安装目录时必须拒绝（防误删别人的运行时）
+    $env:EP_RUNTIME_LOCATION = 'C:\Other\Vendor\EdgeWebView\Application'
+    $rLoc = Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf
+    Assert-True 'storage' 'location 不在管辖目录下时拒绝删除' (($rLoc.ok -eq $false) -and ($rLoc.reason -match '不在')) ([string]$rLoc.reason)
+    $env:EP_RUNTIME_LOCATION = $appDir
+    Assert-Eq 'storage' 'location 归属正确时 -WhatIf 正常计数' 2 (Remove-OldRuntimeVersions -AppDir $appDir -KeepVersion '222.0.0.2' -WhatIf).removed
+    Remove-Item Env:\EP_RUNTIME_LOCATION -ErrorAction SilentlyContinue
     if ($oldPv) { $env:EP_RUNTIME_PV = $oldPv } else { Remove-Item Env:\EP_RUNTIME_PV -ErrorAction SilentlyContinue }
 
     # --- 7) 断链复原不留 .wv2bak / .wv2mat，且 deadLinks 为空 ---
@@ -755,8 +764,10 @@ if (Want 'wire') {
     Assert-True 'wire' '两弹窗共用 New-ModeOptionDialog' `
         (($epSrc -match 'function New-ModeOptionDialog') -and ([regex]::Matches($epSrc, 'New-ModeOptionDialog -Title').Count -eq 2))
     Assert-True 'wire' '更新弹窗改用 Get-StorageModeState -WithUpdate' ($epSrc -match 'Get-StorageModeState -WithUpdate')
-    Assert-True 'wire' '死参数已清干净（FallbackDir / SkipRegistry / Restore）' `
-        ((-not ($ibSrc -match '\$FallbackDir')) -and (-not ($ibSrc -match '\$SkipRegistry')) -and (-not ($ibSrc -match '\$Restore\b')))
+    Assert-True 'wire' '死参数已清干净（FallbackDir / SkipRegistry）' `
+        (($ibSrc -notmatch '\$FallbackDir') -and ($ibSrc -notmatch '\$SkipRegistry'))
+    Assert-True 'wire' 'EdgeUpdate 政策恢复能力有真实调用点（不再是死参数）' `
+        (($ibSrc -match '\[switch\]\$Restore') -and ($epSrc -match 'Set-EdgeUpdateBlocked -Restore'))
     Assert-True 'wire' 'storage-mode.json 不再写 inboxVersion 死字段' (-not ($ibSrc -match 'inboxVersion = \[string\]\$cfg\.inboxVersion'))
     Assert-True 'wire' '僵尸 RunOnce 分支已删' `
         ((-not ($epSrc -match "'BackupAll' \{ Invoke-CleanAndBackup")) -and (-not ($epSrc -match "'BackupForce'")) -and (-not ($epSrc -match "'BackupFullPanel'")))
@@ -783,6 +794,25 @@ if (Want 'wire') {
     Assert-True 'wire' '确认框不再替未实测的跨卷三合一打包票' `
         (-not ($epSrc -match '日后系统自带 WebView2 版本追平便携版后，可在「存储模式」里切到三合一'))
     Assert-True 'wire' '三合一跨卷时标注"尚未实测"' ($epSrc -match '跨卷符号链接，尚未实测')
+    # ---- v1.4.8：Lite 版借鉴 + 官方政策层 + 归属校验（2026-12-02）----
+    Assert-True 'wire' '瘦身保留繁体语言包 zh-TW.pak' ($tuneSrc -match 'zh-TW\.pak')
+    Assert-True 'wire' '瘦身删除新版 Copilot 桌面应用目录 undocked_copilot' ($tuneSrc -match 'undocked_copilot')
+    Assert-True 'wire' '瘦身跟进 Lite 版：删除 ONNX 推理库 onnxruntime.dll' ($tuneSrc -match "onnxruntime\.dll")
+    Assert-True 'wire' '恢复只删本面板写过的值（有写入记录才动手）' `
+        (($ibSrc -match 'edgeupdate-policy-written\.json') -and ($ibSrc -match '没有找到本面板的写入记录'))
+    Assert-True 'wire' '-Restore -WhatIf 用只读句柄（无管理员也能列出）' `
+        ($ibSrc -match 'OpenSubKey\(\$policyPath, \(-not \$WhatIf\)\)')
+    Assert-True 'wire' '-Restore -WhatIf 只列不删（WhatIf 分支在 DeleteValue 之前）' `
+        (($ibSrc -match 'if \(\$WhatIf\) \{ continue \}') -and ($ibSrc -match '\$k\.DeleteValue\(\$n, \$false\)'))
+    Assert-True 'wire' '政策层只写 WebView2 的两个应用级值（不写全局 UpdateDefault）' `
+        (($ibSrc -match 'Update\{F3017226') -and ($ibSrc -match 'Install\{F3017226') -and (-not ($ibSrc -match "SetValue\(\s*'UpdateDefault'")))
+    Assert-True 'wire' '政策写前有 reg export 备份' ($ibSrc -match 'reg\.exe export')
+    Assert-True 'wire' '恢复只删值、不删键（DeleteValue 有 / DeleteSubKeyTree 无）' `
+        (($ibSrc -match 'DeleteValue') -and (-not ($ibSrc -match 'DeleteSubKeyTree')))
+    Assert-True 'wire' '删旧版前校验 location 归属（可注入 EP_RUNTIME_LOCATION）' `
+        (($ibSrc -match 'function Get-RuntimeRegisteredLocation') -and ($ibSrc -match 'EP_RUNTIME_LOCATION') -and ($ibSrc -match '不在'))
+    Assert-True 'wire' 'Commands/ActiveSetup/Uninstall 三项只读排查存在且声明不改' `
+        (($ibSrc -match 'function Get-EdgeUpdateResiduals') -and ($ibSrc -match '绝不修改任何东西'))
     # ---- v1.4.7：评审第三轮抓到的 2 处真 Bug + 1 处取舍 ----
     Assert-True 'wire' '没有 Data\ 时不做"更新前备份"（否则红框）' `
         ($epSrc -match '还没有 Data\\（首次部署，无用户数据可备份），跳过')

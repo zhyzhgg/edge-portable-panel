@@ -819,6 +819,20 @@ function Remove-OldRuntimeVersions {
         Write-Log $res.reason 'err'
         return $res
     }
+    # 登记表里的 location 必须落在我们管辖的目录下：第三方安装器（如 Lite 版）可能把运行时装到别处，
+    # 盲删会破坏别人的安装（2026-12-02 评审要求）。location 为空时只告警放行 —— 不能因噎废食。
+    $regLoc = (Get-RuntimeRegisteredLocation)
+    if ($regLoc) {
+        $normLoc = $regLoc.TrimEnd('\')
+        $normApp = ([System.IO.Path]::GetFullPath($AppDir)).TrimEnd('\')
+        if (($normLoc -ine $normApp) -and (-not $normLoc.StartsWith($normApp + '\', [System.StringComparison]::OrdinalIgnoreCase))) {
+            $res.reason = ('注册表 location 指向 ' + $regLoc + '，不在 ' + $normApp + ' 下，已拒绝删除（该运行时可能由第三方安装器安装）')
+            Write-Log $res.reason 'err'
+            return $res
+        }
+    } else {
+        Write-Log '登记表里没有 location，跳过安装目录归属校验' 'warn'
+    }
     $targets = @(Get-RuntimeVersionDirs -AppDir $AppDir | Where-Object { $_.Name -ne $KeepVersion })
     if ($targets.Count -eq 0) { $res.ok = $true; $res.reason = '没有其它版本目录，无需清理'; return $res }
     $fails = New-Object System.Collections.ArrayList
@@ -841,17 +855,271 @@ function Remove-OldRuntimeVersions {
     return $res
 }
 
+function Get-RuntimeRegisteredLocation {
+    <# 读 Clients\{F3017226} 的 location（32 位视图）。EP_RUNTIME_LOCATION 仅供单元测试注入。 #>
+    if ($null -ne $env:EP_RUNTIME_LOCATION) { return [string]$env:EP_RUNTIME_LOCATION }
+    $client = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                  [Microsoft.Win32.RegistryHive]::LocalMachine,
+                  [Microsoft.Win32.RegistryView]::Registry32)
+        try {
+            $k = $base.OpenSubKey($client)
+            if (-not $k) { return '' }
+            try { return [string]$k.GetValue('location', '') } finally { $k.Close() }
+        } finally { $base.Close() }
+    } catch { return '' }
+}
+
+function Get-EdgeUpdateResiduals {
+    <#
+      .SYNOPSIS
+        只读排查：列出可能让「防重装」失效、或留下残渣的登记项。**绝不修改任何东西**。
+      .DESCRIPTION
+        2026-12-02 从 Lite 版安装包的注册表 hive 里学到的三类登记点：
+          ① Clients\{...}\Commands\on-finish-install|on-os-upgrade —— EdgeUpdate 自己的"自动修复/重装"入口，
+             这是只禁任务与服务时挡不住的隐蔽渠道；
+          ② Active Setup\Installed Components\{9459C573-…} —— 每次用户登录跑一次 setup.exe 的用户级桩；
+          ③ Uninstall\… 登记项 —— 安装器留下的卸载入口，目录已删时会变成残渣。
+        正常装过 Microsoft Edge 的机器大多带 ②，所以调用方**只记日志、不弹窗**（避免制造误报焦虑）。
+      .OUTPUTS
+        数组，每项 @{ Kind; Detail }
+    #>
+    $out = New-Object System.Collections.ArrayList
+    # ① Commands 钩子（两个视图都扫：EdgeUpdate 是 32 位进程，但 64 位机可能只写了一侧）
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                $ck = $base.OpenSubKey('SOFTWARE\Microsoft\EdgeUpdate\Clients')
+                if ($ck) {
+                    try {
+                        foreach ($g in @($ck.GetSubKeyNames())) {
+                            $gk = $ck.OpenSubKey($g + '\Commands')
+                            if (-not $gk) { continue }
+                            try {
+                                foreach ($cn in @($gk.GetSubKeyNames())) {
+                                    [void]$out.Add([pscustomobject]@{ Kind = 'Commands'; Detail = ($g + ' → ' + $cn) })
+                                }
+                            } finally { $gk.Close() }
+                        }
+                    } finally { $ck.Close() }
+                }
+            } finally { $base.Close() }
+        } catch { }
+    }
+    # ② Active Setup 用户级桩（Edge 的安装器会在登录时跑 --configure-user-settings）
+    try {
+        $as = 'SOFTWARE\Microsoft\Active Setup\Installed Components\{9459C573-B17A-45AE-9F64-1857B5D58CEE}'
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $k = $base.OpenSubKey($as)
+            if ($k) {
+                try {
+                    $stub = [string]$k.GetValue('StubPath', '')
+                    $miss = $false
+                    if ($stub -match '^\s*"([^"]+)"') { $exe = $Matches[1] } elseif ($stub) { $exe = ($stub -split '\s+')[0] } else { $exe = '' }
+                    if ($exe -and -not (Test-Path -LiteralPath $exe)) { $miss = $true }
+                    [void]$out.Add([pscustomobject]@{
+                        Kind   = 'ActiveSetup'
+                        Detail = $(if ($miss) { 'StubPath 指向已不存在的程序（登录时会尝试修复 Edge）：' + $exe } else { '存在用户级登录桩：' + $stub })
+                    })
+                } finally { $k.Close() }
+            }
+        } finally { $base.Close() }
+    } catch { }
+    # ③ 卸载登记项
+    foreach ($u in @(
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge',
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView',
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView2 Runtime'
+    )) {
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $k = $base.OpenSubKey($u)
+                if (-not $k) { continue }
+                try {
+                    $dn = [string]$k.GetValue('DisplayName', '')
+                    $dv = [string]$k.GetValue('DisplayVersion', '')
+                    $us = [string]$k.GetValue('UninstallString', '')
+                    [void]$out.Add([pscustomobject]@{ Kind = 'Uninstall'; Detail = ($dn + ' ' + $dv + $(if ($us) { '（' + $us + '）' } else { '' })) })
+                } finally { $k.Close() }
+            } finally { $base.Close() }
+        } catch { }
+    }
+    return @($out)
+}
+
 function Set-EdgeUpdateBlocked {
     <#
       .SYNOPSIS
-        「防重装」：禁用 EdgeUpdate 的计划任务与更新服务，阻止系统后台把完整版 WebView2 又装回来。
+        「防重装」：阻止 EdgeUpdate 把完整版 WebView2 又装回来 / 自动升级掉我们共享的运行时。
       .DESCRIPTION
-        只做两件可逆的事：schtasks 禁用/启用 MicrosoftEdgeUpdateTask*、服务 edgeupdate/edgeupdatem
-        改 Disabled/Manual。**不删服务、不删任务、不写 IFEO、不动任何 ACL**——只改启动类型，需要微软官方自动更新时可手动把服务改回「手动/自动」并启用同名计划任务（面板不提供自动恢复，避免把它又悄悄放回来）。
-        需要管理员；-WhatIf 只列出会处理谁。 #>
-    param([switch]$WhatIf)
-    $res = [pscustomobject]@{ ok = $false; tasks = @(); services = @(); reason = '' }
-    if (-not (Test-PanelAdmin)) { $res.reason = '需要管理员权限'; return $res }
+        三层，由软到硬，**全部可逆**（2026-12-02 起）：
+
+        L1 官方政策层（主力）—— 只写**应用级**两个值：
+             HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate
+               Update{F3017226-…} = 0
+               Install{F3017226-…} = 0
+           **刻意不写** `UpdateDefault` 与 `AutoUpdateCheckPeriodMinutes`：按微软 Edge Update 策略文档，
+           这两个是**全局总开关**（AutoUpdateCheckPeriodMinutes 作用于 Edge Update 本身而非单个应用），
+           写下去会连系统 Edge `{56EB18F8}` 一起停更 —— 与"只停 WebView2"的目标自相矛盾。
+           写前对已存在的政策键做 `reg export` 备份；写完逐个读回校验。
+
+        L2 调度层（兜底）—— 禁用 MicrosoftEdgeUpdateTask* 计划任务、edgeupdate/edgeupdatem 服务。
+        L3 只读排查 —— Commands 钩子 / Active Setup 桩 / Uninstall 登记项，**只记日志不改**。
+
+        -Restore：**只删 L1 写的那两个值**（绝不整键删除，本机可能原本就有别人配的政策），
+                  不动同键下的其它值，也不动任务与服务（恢复后微软官方更新自然恢复）。
+        需要管理员；-WhatIf 只列出计划、不写任何东西。
+      .OUTPUTS
+        ok / reason / tasks / services / policy / backup / restored / residuals
+    #>
+    param([switch]$WhatIf, [switch]$Restore)
+    $res = [pscustomobject]@{
+        ok = $false; reason = ''; tasks = @(); services = @()
+        policy = @(); backup = ''; restored = @(); residuals = @()
+    }
+    if (-not (Test-PanelAdmin) -and -not $WhatIf) { $res.reason = '需要管理员权限'; return $res }
+
+    # ── L1 官方政策层 ──
+    $policyPath = 'SOFTWARE\Policies\Microsoft\EdgeUpdate'
+    $policyNames = @(
+        'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'Install{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    )
+    $doneP = New-Object System.Collections.ArrayList
+    if ($Restore) {
+        # 只删**本面板自己写过**的值：从写入记录里取名单。没有记录就一律不动 ——
+        # 本机可能本来就有别人（或早期手工）配的政策，整键/整值盲删会误伤（2026-12-02 评审）。
+        $recPath = ''
+        try { $recPath = Join-Path (Get-RuntimeCacheDir) 'edgeupdate-policy-written.json' } catch { }
+        $recorded = @()
+        if ($recPath -and (Test-Path -LiteralPath $recPath)) {
+            try {
+                $rec = Get-Content -LiteralPath $recPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $recorded = @($rec.names) | Where-Object { $_ }
+            } catch { $recorded = @() }
+        }
+        if (@($recorded).Count -eq 0) {
+            Write-Log '政策层：没有找到本面板的写入记录，为避免误删他人配置已跳过（任务/服务不受影响）' 'warn'
+            $res.reason = '没有本面板的写入记录'
+            $res.ok = $true
+            return $res
+        }
+        foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+            try {
+                # -WhatIf 只读打开：无管理员权限时也能给出"会删哪些"的结论
+                $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+                try {
+                    $k = $base.OpenSubKey($policyPath, (-not $WhatIf))
+                    if ($k) {
+                        try {
+                            foreach ($n in $recorded) {
+                                if ($null -eq $k.GetValue($n, $null)) { continue }
+                                [void]$doneP.Add($n)
+                                if ($WhatIf) { continue }
+                                $k.DeleteValue($n, $false)
+                                Write-Log ('已移除面板写的政策值：' + $n) 'ok'
+                            }
+                        } finally { $k.Close() }
+                    }
+                } finally { $base.Close() }
+            } catch { Write-Log ('移除政策值失败：' + $_.Exception.Message) 'warn' }
+        }
+        $res.restored = @($doneP | Sort-Object -Unique)
+        $res.ok = $true
+        if (-not $WhatIf) {
+            # 记录用掉即删：下次恢复不会去动别人后来写的值
+            if ($recPath) { Remove-Item -LiteralPath $recPath -Force -ErrorAction SilentlyContinue }
+        }
+        if (@($res.restored).Count -eq 0) { Write-Log '政策层：记录里的值当前都不存在（可能已被移除）' 'warn' }
+        return $res
+    }
+    if ($WhatIf) {
+        foreach ($n in $policyNames) { [void]$doneP.Add($n) }
+        $res.policy = @($doneP)
+        $res.ok = $true
+        $res.residuals = @(Get-EdgeUpdateResiduals)
+        return $res
+    }
+    # 备份：只有该键已存在才需要（否则恢复=删值即可）
+    try {
+        $exists = $false
+        $b32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try { $exists = ($null -ne $b32.OpenSubKey($policyPath)) } finally { $b32.Close() }
+        if ($exists) {
+            $bkDir = Get-RuntimeCacheDir
+            if ($bkDir -and -not (Test-Path -LiteralPath $bkDir)) { New-Item -ItemType Directory -Force -Path $bkDir | Out-Null }
+            $bk = Join-Path $bkDir ('edgeupdate-policy-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.reg')
+            & reg.exe export ('HKLM\' + $policyPath) $bk /y 2>&1 | Out-Null
+            if (Test-Path -LiteralPath $bk) { $res.backup = $bk; Write-Log ('已备份现有 EdgeUpdate 政策：' + $bk) 'ok' }
+            else { Write-Log 'EdgeUpdate 政策备份失败（继续写，但恢复时只能靠删值）' 'warn' }
+        }
+    } catch { Write-Log ('EdgeUpdate 政策备份异常：' + $_.Exception.Message) 'warn' }
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                $k = $base.CreateSubKey($policyPath)
+                if ($k) {
+                    try {
+                        foreach ($n in $policyNames) {
+                            $k.SetValue($n, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+                            $back = $k.GetValue($n, $null)   # 读回校验：被策略/杀软静默拦下时写入是假象
+                            if ($null -ne $back -and [int]$back -eq 0) {
+                                if (-not ($doneP -contains $n)) { [void]$doneP.Add($n) }
+                            } else {
+                                Write-Log ('政策值写入后读回不一致：' + $n) 'warn'
+                            }
+                        }
+                    } finally { $k.Close() }
+                }
+            } finally { $base.Close() }
+        } catch { Write-Log ('写 EdgeUpdate 政策失败：' + $_.Exception.Message) 'warn' }
+    }
+    $res.policy = @($doneP | Sort-Object -Unique)
+    # 落"写入记录"：恢复时只删这里记过的名字，绝不盲删本机原有政策（2026-12-02 评审）
+    if (@($res.policy).Count -gt 0) {
+        try {
+            $recDir = Get-RuntimeCacheDir
+            if ($recDir -and -not (Test-Path -LiteralPath $recDir)) { New-Item -ItemType Directory -Force -Path $recDir | Out-Null }
+            if ($recDir) {
+                $recFile = Join-Path $recDir 'edgeupdate-policy-written.json'
+                $prev = @()
+                if (Test-Path -LiteralPath $recFile) {
+                    try { $prev = @((Get-Content -LiteralPath $recFile -Raw -Encoding UTF8 | ConvertFrom-Json).names) | Where-Object { $_ } } catch { $prev = @() }
+                }
+                $allNames = @(@($prev) + @($res.policy) | Sort-Object -Unique)
+                [pscustomobject]@{ names = $allNames; time = (Get-Date).ToString('s') } |
+                    ConvertTo-Json -Compress | Set-Content -LiteralPath $recFile -Encoding UTF8
+            }
+        } catch { Write-Log ('写入记录保存失败（不影响防重装）：' + $_.Exception.Message) 'warn' }
+    }
+    if (@($res.policy).Count -gt 0) {
+        Write-Log ('政策层已生效（仅 WebView2）：' + (@($res.policy) -join '、') + ' = 0') 'ok'
+    }
+    # 提示：本机若原本就有全局停更值，说明它来自别处，恢复时不会被删
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64)) {
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            try {
+                $k = $base.OpenSubKey($policyPath)
+                if ($k) {
+                    try {
+                        foreach ($g in @('UpdateDefault', 'AutoUpdateCheckPeriodMinutes')) {
+                            if ($null -ne $k.GetValue($g, $null)) {
+                                Write-Log ('注意：本机已存在全局停更值 ' + $g + '（非本面板写入，恢复时不会删除；它会让系统 Edge 也不更新）') 'warn'
+                            }
+                        }
+                    } finally { $k.Close() }
+                }
+            } finally { $base.Close() }
+        } catch { }
+    }
+
+    # ── L2 调度层（兜底，保留原行为）──
     $doneT = New-Object System.Collections.ArrayList
     # Windows 上 EdgeUpdate 的任务名常带随机后缀（如 MicrosoftEdgeUpdateTaskMachineCore{GUID}），
     # 写死两个精确名字很容易一个都匹配不到 —— 用通配枚举，且前缀足够独特，不会误伤别的系统任务。
@@ -867,10 +1135,8 @@ function Set-EdgeUpdateBlocked {
         $taskTargets = @('MicrosoftEdgeUpdateTaskMachineCore', 'MicrosoftEdgeUpdateTaskMachineUA')
     }
     foreach ($t in $taskTargets) {
-        if ($WhatIf) { [void]$doneT.Add($t); continue }
         try {
-            $flag = '/DISABLE'
-            $o = & schtasks.exe /Change /TN $t $flag 2>&1
+            $o = & schtasks.exe /Change /TN $t /DISABLE 2>&1
             if ($LASTEXITCODE -eq 0) {
                 [void]$doneT.Add($t)
                 Write-Log ('已禁用 EdgeUpdate 计划任务：' + $t) 'ok'
@@ -885,7 +1151,6 @@ function Set-EdgeUpdateBlocked {
     foreach ($name in @('edgeupdate', 'edgeupdatem')) {
         $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
         if (-not $svc) { continue }
-        if ($WhatIf) { [void]$doneS.Add($name); continue }
         try {
             if ($svc.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
             Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
@@ -897,8 +1162,15 @@ function Set-EdgeUpdateBlocked {
     }
     $res.tasks = @($doneT)
     $res.services = @($doneS)
-    $res.ok = ((@($doneT).Count + @($doneS).Count) -gt 0)
-    if (-not $res.ok) { $res.reason = '没有找到可处理的 EdgeUpdate 计划任务或服务' }
+
+    # ── L3 只读排查（只记日志）──
+    $res.residuals = @(Get-EdgeUpdateResiduals)
+    foreach ($r in @($res.residuals)) {
+        Write-Log ('EdgeUpdate 残留项（只读排查）：[' + $r.Kind + '] ' + $r.Detail) 'warn'
+    }
+
+    $res.ok = ((@($doneP).Count + @($doneT).Count + @($doneS).Count) -gt 0)
+    if (-not $res.ok) { $res.reason = '没有找到可处理的 EdgeUpdate 计划任务、服务或政策' }
     return $res
 }
 
