@@ -95,6 +95,63 @@ function Get-ZhWorkDir([string]$fallbackBase) {
     }
     return (Join-Path $fallbackBase 'work')
 }
+function Get-ZhCacheStampText([string]$ZhDir, [string]$EdgeDir) {
+    <#  策略管理「中文副本」的缓存指纹 = 三个输入文件的内容哈希合成串。
+        为什么必须用内容哈希（2026-12-03 实测）：
+          · 不能用 mtime —— Host.cs 每次启动把 zh-CN.json / translate.ps1 重新解包到新的
+            %TEMP%\EdgePanel-<pid>-<guid8>\（FileMode.Create 写、不调 SetLastWriteTime），
+            这两个文件的 mtime 恒等于启动时刻，任何 mtime 比较都会失真。
+          · 不能用 $script:panelVersion —— build.ps1 -Bump 只动 Host.cs 的 ResourceVersion 末段，
+            不动 panelVersion；只改词库 + -Bump 时版本号不变，指纹不失效。
+          · 必须含外部文件（Edge\debloater-gui.ps1）—— 它不在 EXE 里，可能被上游更新或用户替换。
+        用 [Security.Cryptography.SHA256]::Create() 直调而不是 Get-FileHash：后者每次调用有
+        ~2.5 ms 的 cmdlet 固定开销（三文件 128 KB 实测 7.58 ms vs 4.72 ms）。 #>
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $sb = New-Object System.Text.StringBuilder
+        $inputs = @(
+            (Join-Path $ZhDir 'zh-CN.json'),
+            (Join-Path $ZhDir 'translate.ps1'),
+            (Join-Path $EdgeDir 'debloater-gui.ps1')
+        )
+        foreach ($f in $inputs) {
+            if ($f -and (Test-Path -LiteralPath $f)) {
+                try {
+                    $h = [BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($f))).Replace('-', '')
+                    [void]$sb.Append($h.Substring(0, 16))
+                } catch { [void]$sb.Append('ERR0000000000000') }
+            } else { [void]$sb.Append('MISSING000000000') }
+            [void]$sb.Append('|')
+        }
+        return $sb.ToString()
+    } finally { $sha.Dispose() }
+}
+
+function Test-ZhCacheFresh([string]$WorkDir, [string]$ZhDir, [string]$EdgeDir) {
+    <#  中文副本是否可复用：out.ps1 存在 + out.stamp 与当前三文件指纹一致。 #>
+    if (-not $WorkDir) { return $false }
+    $outPs1 = Join-Path $WorkDir 'out.ps1'
+    $stampFile = Join-Path $WorkDir 'out.stamp'
+    if (-not (Test-Path -LiteralPath $outPs1)) { return $false }
+    if (-not (Test-Path -LiteralPath $stampFile)) { return $false }
+    try {
+        $want = Get-ZhCacheStampText $ZhDir $EdgeDir
+        $have = ([System.IO.File]::ReadAllText($stampFile, [System.Text.Encoding]::UTF8)).Trim()
+        return ($have -eq $want)
+    } catch { return $false }
+}
+
+function Save-ZhCacheStamp([string]$WorkDir, [string]$ZhDir, [string]$EdgeDir) {
+    <#  翻译成功后写回指纹。写失败不算致命（下次只是重译一次）。 #>
+    if (-not $WorkDir) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $WorkDir)) { New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null }
+        $want = Get-ZhCacheStampText $ZhDir $EdgeDir
+        [System.IO.File]::WriteAllText((Join-Path $WorkDir 'out.stamp'), $want, (New-Object System.Text.UTF8Encoding($false)))
+        return $true
+    } catch { return $false }
+}
+
 function Test-PortableEdgeDir([string]$dir) {
     <#  判断目录是否为本项目的便携 Edge 目录（严防误认系统原版 Edge）：
         ① 排除 Windows / Program Files 等系统目录；

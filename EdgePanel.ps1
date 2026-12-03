@@ -7,7 +7,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.11'
+$script:panelVersion = '1.4.12'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -2176,8 +2176,10 @@ function New-ModeOptionDialog {
     return [pscustomobject]@{ Dialog = $dlg; Modes = $rbs; NextY = $y; W = $w; Pad = $pad; Inner = $inner }
 }
 
-function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确定', [string]$cancelText = '取消', [switch]$Danger, [switch]$FocusCancel, [string]$WarnText = '') {
+function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确定', [string]$cancelText = '取消', [switch]$Danger, [switch]$FocusCancel, [string]$WarnText = '', [string]$MutedText = '') {
     # 统一的自绘确认框（深色主题）：确定=绿色 primary；取消=secondary；-Danger 时确定变红
+    # -MutedText：正文下方的灰色小字补充说明（不抢眼、不算警示；用于"模式/占用"这类附注，
+    #   避免把长括号塞进正文导致折行混乱 —— 2026-12-03 用户要求）
     if ($RunOnce) { return $true }
     if (-not $form -or $form.IsDisposed) { return $true }
     $w = S 470; $pad = S 18; $inner = $w - 2 * $pad
@@ -2199,6 +2201,28 @@ function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确
     $lb.Location = New-Object System.Drawing.Point($pad, $pad)
     $lb.Size = New-Object System.Drawing.Size($inner, $h)
     $dlg.Controls.Add($lb)
+    # 可选灰色小字附注：正文正下方，紧贴（不占警示色、不加分隔）
+    $extraY = $pad + $h
+    if ($MutedText) {
+        $probeM = New-Object System.Windows.Forms.Label
+        $probeM.AutoSize = $true
+        $probeM.MaximumSize = New-Object System.Drawing.Size($inner, 0)
+        $probeM.Text = $MutedText
+        $probeM.Font = $fontSmall
+        $mutedH = [int]$probeM.PreferredHeight
+        $probeM.Dispose()
+        if ($mutedH -lt (S 16)) { $mutedH = S 16 }
+        $ml = New-Object System.Windows.Forms.Label
+        $ml.AutoSize = $false
+        $ml.Text = $MutedText
+        $ml.Font = $fontSmall
+        $ml.ForeColor = $clrMuted
+        $ml.BackColor = [System.Drawing.Color]::Transparent
+        $ml.Location = New-Object System.Drawing.Point($pad, ($extraY + (S 8)))
+        $ml.Size = New-Object System.Drawing.Size($inner, $mutedH)
+        $dlg.Controls.Add($ml)
+        $extraY = $ml.Top + $mutedH
+    }
     # 可选红色警示行：正文下方单独一块，用于突出"会带来副作用"的说明
     $warnBlock = 0
     if ($WarnText) {
@@ -2216,13 +2240,15 @@ function Show-DialogAsk([string]$title, [string]$message, [string]$okText = '确
         $wl.Font = $fontBase
         $wl.ForeColor = $clrBad
         $wl.BackColor = [System.Drawing.Color]::Transparent
-        $wl.Location = New-Object System.Drawing.Point($pad, ($pad + $h + (S 10)))
+        $wl.Location = New-Object System.Drawing.Point($pad, ($extraY + (S 10)))
         $wl.Size = New-Object System.Drawing.Size($inner, $warnH)
         $dlg.Controls.Add($wl)
         $warnBlock = $warnH + (S 10)
     }
     $okVariant = if ($Danger) { 'danger' } else { 'primary' }
-    $ft = Add-DialogFooter $dlg $w ($pad + $h + $warnBlock) $okText $okVariant $cancelText
+    $footerTop = $extraY + $warnBlock
+    if ($warnBlock -eq 0 -and $MutedText) { $footerTop = $extraY + (S 8) }
+    $ft = Add-DialogFooter $dlg $w $footerTop $okText $okVariant $cancelText
     if ($FocusCancel) { try { $dlg.ActiveControl = $ft.Cancel } catch { } }
     $res = $dlg.ShowDialog($form)
     try { $dlg.Dispose() } catch { }
@@ -3607,6 +3633,24 @@ function Open-PolicyGui {
     if (-not (Test-Path $runZh)) { Write-Log ('找不到 ' + $runZh) 'err'; return }
     # 防重入：连点两次会起两个 run-zh → 两次 UAC
     if ($script:policyGuiProc) { try { if (-not $script:policyGuiProc.HasExited) { Write-Log '策略管理窗口已经打开，请先在它里面操作' 'warn'; return } } catch { } }
+    # 二次确认（2026-12-03）：把"两个入口范围不同"讲清楚，默认焦点放「取消」降低误入
+    if (-not $RunOnce -and -not $env:EP_NO_PROMPT -and $form -and -not $form.IsDisposed) {
+        $mainCnt = 0
+        try {
+            $bFile = Join-Path $scriptsDir 'EdgePolicyBaseline.json'
+            if (Test-Path -LiteralPath $bFile) {
+                $bl = [System.IO.File]::ReadAllText($bFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                $mainCnt = @($bl | Where-Object { $_ -and -not $_.remove }).Count
+            }
+        } catch { }
+        $msgGui = "日常使用建议直接点主界面的「应用推荐策略」：它写入面板精选的 " + $mainCnt + " 条基线策略，范围克制、可预期。`r`n`r`n" +
+                  "进入「策略管理」界面适合按需微调单条策略。界面里那个「应用全部」按钮会勾选上游的全部非废弃策略，范围比面板基线大得多（其中有些项会改变浏览器的正常行为）。`r`n`r`n" +
+                  "确认要进入策略管理界面吗？"
+        if (-not (Show-DialogAsk '进入策略管理界面？' $msgGui '进入管理界面' '取消' -FocusCancel)) {
+            Write-Log '已取消打开策略管理界面（建议直接用「应用推荐策略」）'
+            return
+        }
+    }
     try {
         $env:EP_THEME = if ($script:isDark) { 'dark' } else { 'light' }
         # 上游策略 GUI 会自己提权重启，环境变量在提权后丢失 ⇒ 再写一份跨提权可读的主题文件
@@ -3624,13 +3668,16 @@ function Open-PolicyGui {
             if (Test-Path -LiteralPath $legacy) { $outPs1 = $legacy }
         }
         $upSrc = Join-Path $edgeRoot 'debloater-gui.ps1'
-        # 快路径：中文副本已生成且不比上游脚本旧 ⇒ 直接拉起它，省掉"下载 + 翻译 + 一次冷启动"
+        # 快路径：中文副本可复用 ⇒ 直接拉起它，省掉"下载 + 翻译 + 一次冷启动"
+        # 判据（2026-12-03 改）：**不能用 mtime** —— Host.cs 每次启动把 zh-CN.json / translate.ps1
+        # 重新解包到新的 %TEMP%\EdgePanel-<pid>-<guid8>\（FileMode.Create、不调 SetLastWriteTime），
+        # 这两个文件的 mtime 恒等于启动时刻；也不能用 $script:panelVersion（-Bump 只动
+        # ResourceVersion 末段、不动 panelVersion，只改词库时版本号不变）。
+        # 改用三输入文件的内容指纹，与 run-zh.ps1 的复用判据共用同一个函数。
         $fast = $false
         try {
-            if (Test-Path -LiteralPath $outPs1) {
-                $fast = if (Test-Path -LiteralPath $upSrc) { ((Get-Item -LiteralPath $outPs1).LastWriteTime -ge (Get-Item -LiteralPath $upSrc).LastWriteTime) } else { $true }
-            }
-        } catch { }
+            $fast = Test-ZhCacheFresh -WorkDir (Split-Path $outPs1 -Parent) -ZhDir $zhDir -EdgeDir $edgeRoot
+        } catch { $fast = $false }
         if ($fast) {
             # 快路径跳过 run-zh，所以它那步「复制 chrome++.ini」要在这里补上：
             # out.ps1 靠同目录的 chrome++.ini 读 policy_key，过期会导致策略读写到错误的键
@@ -4071,11 +4118,10 @@ function Get-StorageModeState {
 
     $vL = $null; $vI = $null
     if (-not $info.complete) {
-            # 低版本 Windows 没有这个组件（Win11 22H2+ 才内置），给出人能看懂的说明而不是裸错误
-            $st.CanInbox = $false
-            $st.InboxWhy = if ($info.reason -like 'inbox 目录不存在*') {
-                '本机 Windows 未内置 WebView2 组件（需 Win11 22H2 及以上）；可用「二合一」或「独立」'
-            } else { '系统组件不可用：' + $info.reason }
+        # reason 已由 Get-InboxInfo 写成「人话 + 括号技术细节」（2026-12-03 统一），这里直接透出，
+        # 不再在展示层做一次映射 —— 否则两处口径各改一半，正是上次只有 Win10 那条被翻译的原因。
+        $st.CanInbox = $false
+        $st.InboxWhy = [string]$info.reason
     } elseif (-not [version]::TryParse($st.InboxVer, [ref]$vI)) {
         $st.CanInbox = $false; $st.InboxWhy = '读不到系统组件版本'
     } elseif (-not [version]::TryParse($st.LocalVer, [ref]$vL)) {
@@ -4129,26 +4175,34 @@ function Show-StorageModeDialog {
            Sub = $(if ($st.CanInbox) { '与系统自带组件共用文件 · 锁定系统版本 ' + $st.InboxVer + ' · 原地建链，无需下载' + $(if (-not $st.SameVolume) { ' · 跨卷符号链接，尚未实测' } else { '' }) + $st.UacNote }
                    else { $(if ($st.InboxWhy) { $st.InboxWhy } else { '当前不可用' }) }) }
     )
+    # 副作用警告（2026-12-03 补厚）：副标题空间只够写"目标版本 + 要不要下载 + 要不要 UAC"，
+    # 真正会改变系统行为的后果放这里讲清，避免用户点完才发现 Office/Teams 换了内核。
+    $noteSide = "切换的实际影响：`r`n" +
+                "· 二合一：会改写系统 WebView2 的版本指向（Clients\{F3017226} 的 pv）→ Office / Teams / 小组件等依赖系统 WebView2 的程序会改用便携版内核；此后由面板随便携 Edge 同步升级。`r`n" +
+                "· 三合一：便携版与系统 WebView2 一并锁定为 Windows 自带组件版本（不再跟最新正式版）；系统累积更新清理旧组件后需点「重新对齐」。"
     # 已停用 WebView2 自动更新时，顺手给一条恢复指引（入口在 GUI 里能开、也得能关）
     $noteEdgeUpd = ''
     try {
         $recF = Join-Path (Get-RuntimeCacheDir) 'edgeupdate-policy-written.json'
         if (Test-Path -LiteralPath $recF) {
-            $noteEdgeUpd = '当前已停用 WebView2 自动更新（面板写入的政策值）。如需恢复微软官方更新，运行：EdgePanel.exe -RunOnce EdgeUpdateRestore'
+            $noteEdgeUpd = "`r`n`r`n当前已停用 WebView2 自动更新（面板写入的政策值）。如需恢复微软官方更新，运行：EdgePanel.exe -RunOnce EdgeUpdateRestore"
         }
     } catch { }
-    $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Note $noteEdgeUpd -Modes $modes -DefaultMode $defMode
+    $bd = New-ModeOptionDialog -Title '切换存储模式' -Lead @($leadL1, $leadL2) -Note ($noteSide + $noteEdgeUpd) -Modes $modes -DefaultMode $defMode
     $dlg = $bd.Dialog; $y = $bd.NextY; $w = $bd.W
     $rbIndependent = $bd.Modes['independent']; $rbLinked = $bd.Modes['linked']; $rbInbox = $bd.Modes['inbox']
 
     [void](Add-DialogFooter $dlg $w ($y + (S 4)) '切换' 'primary' '取消')
+    # 尺寸探针（2026-12-03）：副作用说明变长后要能验证"低分辨率/高缩放下不超屏"，冒烟与回归据此断言
+    $sizeTxtSD = ''
+    try { $sizeTxtSD = [string]$dlg.Size } catch { }
     $res = $dlg.ShowDialog($form)
     $mode = if ($rbInbox -and $rbInbox.Checked) { 'inbox' }
             elseif ($rbIndependent -and $rbIndependent.Checked) { 'independent' }
             else { 'linked' }
     try { $dlg.Dispose() } catch { }
-    if ($res -ne 'OK') { return @{ Ok = $false; Mode = $mode } }
-    return @{ Ok = $true; Mode = $mode }
+    if ($res -ne 'OK') { return @{ Ok = $false; Mode = $mode; Size = $sizeTxtSD } }
+    return @{ Ok = $true; Mode = $mode; Size = $sizeTxtSD }
 }
 
 function Show-RuntimeCleanupDialog {
@@ -4689,23 +4743,26 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
                   elseif ($target -and $target.version) { [string]$target.version }
                   else { '最新正式版' }
         $modeLabel = Get-StorageModeLabel $storageMode
+        # 占用口径（2026-12-03 修正）：独立模式原来写「约 1.08 GB」，实际是
+        # 「便携程序 552 MB + 系统 WebView2 521 MB」，而系统那份本来就有、不算本次新增；
+        # 空包根首次部署时 Data\ 还是空的 ⇒ 应报"程序瘦身后 + 长期含数据的量"两层。
         $sizeTxt = switch ($storageMode) {
-            'inbox'       { '约 26 MB（与系统自带组件共用文件）' }
-            'linked'      { '约 566 MB（与系统 WebView2 共用文件）' }
-            default       { '约 1.08 GB（便携包自带完整运行时）' }
+            'inbox'  { '约 26 MB（与系统自带组件共用文件）' }
+            'linked' { '约 566 MB（与系统 WebView2 共用运行时）' }
+            default  { '约 555 MB（瘦身后；长期含用户数据通常 ≈ 1 GB）' }
         }
         $actTxt = if ($isFresh) { '部署' } else { '更新' }
+        # 正文只留「标签：值」四行；模式说明与被份说明降到灰色小字，避免长括号把正文折乱
         $msgMain = '目标目录：' + $pkgRoot + "`r`n" +
                    '目标版本：' + $verTxt + "`r`n" +
-                   '存储模式：' + $modeLabel + '（沿用当前；要换档请点主界面「存储模式 · 切换」）' + "`r`n" +
+                   '存储模式：' + $modeLabel + "`r`n" +
                    '预计占用：' + $sizeTxt + "`r`n"
-        if ($noteBk) { $msgMain += "`r`n" + $noteBk + "`r`n" }
-        if ($withSlim) { $msgMain += "`r`n完成后会执行瘦身（删语言包等可再下的文件）。" + "`r`n" }
-        if ($storageMode -eq 'independent') {
-            $msgMain += "`r`n提示：如需与系统 WebView2 共用运行时、省约 500 MB，装完后可点「存储模式 · 切换」。" + "`r`n"
-        }
+        if ($withSlim) { $msgMain += "`r`n完成后会自动瘦身（删语言包等可再下的文件）。" + "`r`n" }
         $msgMain += "`r`n现在开始下载并" + $actTxt + "吗？"
-        if (-not (Show-DialogAsk ('在此目录' + $actTxt + '便携 Edge？') $msgMain ('开始' + $actTxt) '取消')) {
+        $modeHint = if ($isFresh) { '首次部署默认独立；装完可在主界面「存储模式 · 切换」换成二合一 / 三合一以节省空间' }
+                    else { '沿用当前存储模式；要换档请点主界面「存储模式 · 切换」' }
+        if ($noteBk) { $modeHint += "`r`n" + $noteBk }
+        if (-not (Show-DialogAsk ('在此目录' + $actTxt + '便携 Edge？') $msgMain ('开始' + $actTxt) '取消' -MutedText $modeHint)) {
             Write-Log ('已取消' + $actTxt)
             return
         }
@@ -4775,7 +4832,15 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
                 $dl
             )
         } else { $mirrors = @($dl) }   # 本地演练文件不套加速前缀
-        foreach ($u in $mirrors) { Write-Log ('候选下载源：' + $u) }
+        # 日志只打一行汇总（2026-12-03）：原来 foreach 一次刷 6 条完整长 URL，把日志区撑得很长且难读。
+        # 完整地址降到 -Det 明细（只进磁盘日志，不上界面）；全部失败时下面下载循环会把整串列出来定位。
+        if ($mirrors.Count -gt 1) {
+            $mDomains = @($mirrors | ForEach-Object { try { ([uri]$_).Host } catch { '直连' } } | Select-Object -Unique)
+            Write-Log ('候选下载源 ' + $mirrors.Count + ' 个：' + ($mDomains -join ' / '))
+            foreach ($u in $mirrors) { Write-Log ('  · ' + $u) -Det }
+        } else {
+            Write-Log ('下载源：' + $mirrors[0])
+        }
 
         # 下载丢到后台 Runspace：UI 线程只轮询进度文件，窗口任何时候都能关
         $progFile = Join-Path $temp 'progress.json'
@@ -5817,7 +5882,7 @@ Write-Log ('面板已启动；包根：' + $pkgRoot)
             $t4.Start()
             try {
                 $r4 = Show-StorageModeDialog -AlwaysShow
-                Write-Log ('存储模式弹窗冒烟：构造成功 Ok=' + $r4.Ok + ' Mode=' + $r4.Mode) 'ok'
+                Write-Log ('存储模式弹窗冒烟：构造成功 Ok=' + $r4.Ok + ' Mode=' + $r4.Mode + ' 尺寸=' + [string]$r4.Size) 'ok'
             } catch {
                 Write-Log ('存储模式弹窗冒烟失败：' + $_.Exception.Message) 'err'
             } finally { try { $t4.Stop(); $t4.Dispose() } catch { } }

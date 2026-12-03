@@ -373,6 +373,49 @@ try {
     }
     `$script:epTabHits = 0
     Ep-CompactTabFlow $formVar
+    # 防裁切（2026-12-03 实测定位）：上游窗体写死 Size=850x680 + FixedDialog + 全脚本 0 处 Anchor
+    # ⇒ 只要「逻辑可用高度 < 680」底栏 5 个按钮就被窗体自身底边裁掉
+    # （1080p@175% 可用 594、笔记本 1366x768@125% 可用 582 都必现；1080p@100% 能放下所以本机正常）。
+    # 修法：按工作区收尺寸 → "贴底"的日志框/底栏整体上移 → 中部内容区收高度 → AutoScroll 兜底。
+    function Ep-FitToScreen(`$f) {
+        if (-not `$f) { return }
+        try {
+            `$wa = `$null
+            try { `$wa = ([System.Windows.Forms.Screen]::FromControl(`$f)).WorkingArea } catch { }
+            if (-not `$wa) { `$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea }
+            `$maxW = `$wa.Width - 40
+            `$maxH = `$wa.Height - 60
+            if (`$f.Width -le `$maxW -and `$f.Height -le `$maxH) { return }
+            `$origClientH = `$f.ClientSize.Height
+            `$f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+            `$f.MaximizeBox = `$true
+            `$f.Size = New-Object System.Drawing.Size([Math]::Min(`$f.Width, `$maxW), [Math]::Min(`$f.Height, `$maxH))
+            `$delta = `$origClientH - `$f.ClientSize.Height
+            if (`$delta -le 0) { return }
+            foreach (`$c in @(`$f.Controls)) {
+                `$gap = `$origClientH - (`$c.Top + `$c.Height)
+                if (`$gap -le 120) {
+                    # 贴底控件（日志框 gap≈61 / 底栏 gap≈6）：整体上移，保持与窗体底边的距离
+                    `$c.Top = [Math]::Max(0, `$c.Top - `$delta)
+                } elseif (`$c.Height -gt 100) {
+                    # 中部弹性区（内容宿主 / 搜索列表）：收高度；其直接子面板同步收，保住内部滚动条
+                    `$c.Height = [Math]::Max(60, `$c.Height - `$delta)
+                    foreach (`$cc in @(`$c.Controls)) {
+                        if (`$cc.Height -gt 60) { `$cc.Height = [Math]::Max(40, `$cc.Height - `$delta) }
+                    }
+                }
+            }
+            # 兜底：分类阈值（gap ≤ 120）万一判错（控件被上游改高/改矮），
+            # 任何仍超出客户区底边的控件一律上移贴齐，保证不会被窗体自身裁掉。
+            `$epCh = `$f.ClientSize.Height
+            foreach (`$c in @(`$f.Controls)) {
+                if ((`$c.Top + `$c.Height) -gt `$epCh) { `$c.Top = [Math]::Max(0, `$epCh - `$c.Height) }
+            }
+            # 注意：**不要**开 `$f.AutoScroll —— 实测它会触发 WinForms 自动滚动，
+            # 把刚挪好的子控件整体重排（底栏又跑出客户区）。尺寸与位置算准就够了。
+        } catch { }
+    }
+    Ep-FitToScreen $formVar
     $formVar.Opacity = 0
     $formVar.Add_Shown({ try { `$this.Refresh(); `$this.Opacity = 1 } catch { `$this.Opacity = 1 } })
 

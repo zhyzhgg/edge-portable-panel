@@ -65,12 +65,12 @@ function Get-InboxInfo {
         exists = $false; version = ''; componentDir = ''
         fileCount = 0; sizeMiB = 0; complete = $false; reason = ''
     }
-    if (-not (Test-Path -LiteralPath $InboxRoot)) { $r.reason = 'inbox 目录不存在'; return $r }
+    if (-not (Test-Path -LiteralPath $InboxRoot)) { $r.reason = '本机 Windows 未内置 WebView2 组件，需 Win11 22H2 及以上（inbox 目录不存在）'; return $r }
     $r.exists  = $true
     $r.version = Get-InboxVersion -InboxRoot $InboxRoot
-    if (-not $r.version) { $r.reason = 'inbox 里没有唯一的 <ver>.manifest'; return $r }
+    if (-not $r.version) { $r.reason = '系统自带组件清单异常，可能系统文件损坏（inbox 里没有唯一的 <ver>.manifest）'; return $r }
     $r.componentDir = Resolve-InboxComponentDir -Version $r.version -InboxRoot $InboxRoot
-    if (-not $r.componentDir) { $r.reason = '找不到承载该版本的 WinSxS 组件目录'; return $r }
+    if (-not $r.componentDir) { $r.reason = '系统自带组件的实体目录缺失，可能已被系统清理（找不到承载该版本的 WinSxS 组件目录）'; return $r }
 
     $files = @(Get-ChildItem -LiteralPath $InboxRoot -Recurse -File -Force -ErrorAction SilentlyContinue)
     $r.fileCount = $files.Count
@@ -80,13 +80,13 @@ function Get-InboxInfo {
     foreach ($rel in @('msedge.dll', 'msedgewebview2.exe', 'resources.pak', 'icudtl.dat',
                        'EBWebView\x64\EmbeddedBrowserWebView.dll')) {
         if (-not (Test-Path -LiteralPath (Join-Path $InboxRoot $rel))) {
-            $r.reason = ('inbox 缺少核心文件：' + $rel); return $r
+            $r.reason = ('系统自带 WebView2 组件不完整，缺少 ' + $rel + '，建议让系统更新修复'); return $r
         }
     }
     # 组件目录里也得真有这些文件（建链源是它）
     foreach ($rel in @('msedge.dll', 'resources.pak')) {
         if (-not (Test-Path -LiteralPath (Join-Path $r.componentDir $rel))) {
-            $r.reason = ('WinSxS 组件目录缺少：' + $rel); return $r
+            $r.reason = ('系统组件的实体目录不完整（WinSxS 组件目录缺少 ' + $rel + '）'); return $r
         }
     }
     $r.complete = $true

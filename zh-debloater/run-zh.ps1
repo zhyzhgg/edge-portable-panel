@@ -95,25 +95,20 @@ try {
     else { Log '警告：Edge 目录没有 chrome++.ini，策略键可能不对' 'Yellow' }
 
     # ---- 4. 翻译（能复用就复用）----
-    # 复用条件：中文副本已存在，且不旧于「上游脚本 / 翻译脚本 / 词表」三者中最新的那个
+    # 复用判据（2026-12-03 改）：**不能用 mtime**。Host.cs 每次启动把 zh-CN.json / translate.ps1
+    # 重新解包到新的 %TEMP%\EdgePanel-<pid>-<guid8>\（FileMode.Create、不调 SetLastWriteTime），
+    # 两者 mtime 恒等于启动时刻 ⇒ 旧写法 $newest 恒为 now、$reuse 恒为 false，
+    # 这段"能复用就复用"其实一直没生效过。改比三输入文件的内容指纹（见 _Common.ps1）。
     $mapFile = Join-Path $here 'zh-CN.json'
     $transFile = Join-Path $here 'translate.ps1'
-    $reuse = $false
-    if ((Test-Path -LiteralPath $out) -and (Test-Path -LiteralPath $src)) {
-        try {
-            $outTime = (Get-Item -LiteralPath $out).LastWriteTimeUtc
-            $newest = (Get-Item -LiteralPath $src).LastWriteTimeUtc
-            foreach ($f in @($transFile, $mapFile)) {
-                if ((Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).LastWriteTimeUtc -gt $newest) { $newest = (Get-Item -LiteralPath $f).LastWriteTimeUtc }
-            }
-            $reuse = ($outTime -ge $newest)
-        } catch { $reuse = $false }
-    }
+    $reuse = Test-ZhCacheFresh -WorkDir $work -ZhDir $here -EdgeDir $edge
     if ($reuse) {
-        Log '复用上次的中文副本（上游脚本与词表都没变）' 'Green'
+        Log '复用上次的中文副本（词库 / 翻译脚本 / 上游脚本内容均未变）' 'Green'
     } else {
         # 同进程调用翻译脚本，省掉一次 powershell.exe 冷启动
         & $transFile -Source $src -Out $out -Map $mapFile -Report $report | Out-Null
+        # 翻译完立刻写指纹（失败不致命，下次只是重译一次）
+        [void](Save-ZhCacheStamp -WorkDir $work -ZhDir $here -EdgeDir $edge)
     }
     if (-not (Test-Path $out)) { throw '翻译没有生成 out.ps1' }
     $b = [System.IO.File]::ReadAllBytes($out)[0..2]

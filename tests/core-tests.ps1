@@ -749,8 +749,8 @@ if (Want 'wire') {
         (($hostSrc -match 'IsHeadlessChild') -and ($hostSrc -match 'StorageRaise'))
     Assert-True 'wire' '单实例守卫确实调用了 IsHeadlessChild' ($hostSrc -match '!IsHeadlessChild\(args\)')
     Assert-True 'wire' '更新弹窗不再按 isAdmin 置灰' (-not ($epSrc -match '需以管理员身份运行（需写入系统 WebView2 目录）'))
-        Assert-True 'wire' '更新确认框展示「沿用当前」模式与预计占用' `
-            (($epSrc -match '（沿用当前；要换档请点主界面') -and ($epSrc -match '预计占用：'))
+        Assert-True 'wire' '更新确认框：正文四行 + 模式提示降到灰色小字(-MutedText)' `
+            (($epSrc -match '预计占用：') -and ($epSrc -match '-MutedText \$modeHint') -and ($epSrc -match '首次部署默认独立') -and (-not ($epSrc -match '（沿用当前；要换档请点主界面')))
     Assert-True 'wire' '一键编译.bat 检查 7za.exe 且不再提 7zr' (($batSrc -match '7za\.exe') -and (-not ($batSrc -match '7zr\.exe')))
     Assert-True 'wire' 'Set-RuntimeRegistration 保留既有 name' ($ibSrc -match "GetValue\('name'")
 
@@ -844,6 +844,28 @@ if (Want 'wire') {
         (($epSrc -match '便携包自带完整运行时，不与系统 WebView2 联动') -and ($epSrc -match 'if \(\$isFresh\) \{'))
     Assert-True 'wire' '空包根 + -WithUpdate 不再被早退短路' `
         ($epSrc -match 'if \(\(-not \$WithUpdate -and \$script:noPackage\) -or -not \$pkgRoot\) \{ return \$st \}')
+
+    # ---- 译文缓存指纹（2026-12-03）：%TEMP% 解包出的文件 mtime 恒为启动时刻，判据必须用内容哈希 ----
+    $zcRoot = Join-Path $work 'zhcache'
+    $zcWork = Join-Path $zcRoot 'work'; $zcZh = Join-Path $zcRoot 'zh'; $zcEd = Join-Path $zcRoot 'ed'
+    foreach ($d in @($zcWork, $zcZh, $zcEd)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+    Set-Content -LiteralPath (Join-Path $zcZh 'zh-CN.json') -Value '{"exact":{"a":"b"}}' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $zcZh 'translate.ps1') -Value '# v1' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $zcEd 'debloater-gui.ps1') -Value '# up1' -Encoding UTF8
+    Assert-True 'zhcache' '没有 out.ps1 时不可复用' (-not (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd))
+    Set-Content -LiteralPath (Join-Path $zcWork 'out.ps1') -Value '# out' -Encoding UTF8
+    Assert-True 'zhcache' '有 out.ps1 但缺 out.stamp 时不可复用（升级后首启会重译一次）' (-not (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd))
+    [void](Save-ZhCacheStamp -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd)
+    Assert-True 'zhcache' '写入指纹后可复用（快路径命中）' (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd)
+    Start-Sleep -Milliseconds 40
+    Set-Content -LiteralPath (Join-Path $zcZh 'zh-CN.json') -Value '{"exact":{"a":"CHANGED"}}' -Encoding UTF8
+    Assert-True 'zhcache' '改词库后指纹失效（mtime 判据做不到这点）' (-not (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd))
+    [void](Save-ZhCacheStamp -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd)
+    Start-Sleep -Milliseconds 40
+    Set-Content -LiteralPath (Join-Path $zcEd 'debloater-gui.ps1') -Value '# up2' -Encoding UTF8
+    Assert-True 'zhcache' '换上游脚本后指纹失效' (-not (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd))
+    Assert-True 'wire' '快路径判据已改用内容指纹（不再比 out.ps1 与上游的 mtime）' `
+        (($epSrc -match 'Test-ZhCacheFresh') -and (-not ($epSrc -match 'LastWriteTime -ge \(Get-Item -LiteralPath \$upSrc')))
 }
 
 # ---------------- 收尾 ----------------

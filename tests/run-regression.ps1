@@ -452,6 +452,36 @@ if (-not (Test-Path -LiteralPath (Join-Path $repo 'tools\7za.exe'))) {
 if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
 
+function Test-ScenarioClamp {
+    # 策略管理 GUI「防裁切」注入的算法验证（2026-12-03）：本机 100% 缩放测不出裁切，
+    # 只能从译文里抽出真实的 Ep-FitToScreen，用超高同构窗体强制触发。详见 tests\check-clamp.ps1
+    $sc = 'clamps'
+    $script = Join-Path $PSScriptRoot 'check-clamp.ps1'
+    if (-not (Test-Path -LiteralPath $script)) { Assert-True $sc 'check-clamp.ps1 存在' $false '缺失'; return }
+    $cOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script 2>&1
+    $cRc = $LASTEXITCODE
+    foreach ($cl in @($cOut | Where-Object { $_ -match 'FAIL' })) { Write-Host ('    ' + $cl) -ForegroundColor DarkYellow }
+    $cSum = @($cOut | Where-Object { $_ -match '防裁切算法：' }) | Select-Object -Last 1
+    Assert-True $sc '防裁切算法通过（底栏不被窗体自身裁掉）' ($cRc -eq 0) (([string]$cSum).Trim())
+}
+
+function Test-ScenarioDialogSize {
+    # 弹窗尺寸守卫（2026-12-03）：「切换存储模式」弹窗新加了副作用说明（-Note 变长），
+    # 要确保在最紧的常见环境里不超屏 —— 1366×768@125% 的逻辑可用高度约 582px。
+    $sc = 'dialogsz'
+    $pkg = New-Fixture (Join-Path $workRoot 'dialogsz\pkg')
+    $rt = Join-Path $workRoot 'dialogsz\rt'
+    $r = Invoke-Panel 'StorageDialogSmoke' $pkg $rt -ExtraEnv @{ 'EP_SMOKE_HOLD' = '900'; 'EP_ALLOW_MULTI' = '1' }
+    Assert-True $sc 'StorageDialogSmoke 退出码=0' ($r.Code -eq 0) ('实际 ' + $r.Code)
+    $m = [regex]::Match([string]$r.Log, '存储模式弹窗冒烟：构造成功.*?尺寸=\{Width=(\d+), Height=(\d+)\}')
+    Assert-True $sc '存储模式弹窗冒烟打出尺寸' $m.Success ([string]$r.Log)
+    if ($m.Success) {
+        $dw = [int]$m.Groups[1].Value; $dh = [int]$m.Groups[2].Value
+        Assert-True $sc ('弹窗高度 ' + $dh + 'px ≤ 560（给 582 的可用高度留余量）') ($dh -le 560) ('实际 ' + $dh)
+        Assert-True $sc ('弹窗宽度 ' + $dw + 'px ≤ 620') ($dw -le 620) ('实际 ' + $dw)
+    }
+}
+
 $scenarios = [ordered]@{
     'status'  = { Test-ScenarioStatus }
     'slim'    = { Test-ScenarioSlim }
@@ -462,6 +492,8 @@ $scenarios = [ordered]@{
     'crossvol' = { Test-ScenarioFreshCrossVolume }
     'paths'   = { Test-ScenarioSpecialPaths }
     'encrypted' = { Test-ScenarioEncrypted }
+    'dialogsz' = { Test-ScenarioDialogSize }
+    'clamps' = { Test-ScenarioClamp }
 }
 
 $swAll = [Diagnostics.Stopwatch]::StartNew()
