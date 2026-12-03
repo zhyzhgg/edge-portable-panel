@@ -7,7 +7,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.12'
+$script:panelVersion = '1.4.13'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -3586,7 +3586,9 @@ function Invoke-Action([string]$kind) {
     try {
         Write-Log $job.Log
         $r = Invoke-Ps $job.Script $job.Args
-        if ($kind -eq 'Clean') { Write-CleanerOutput $r.Output }
+            # Brief：界面只留「清理前/清理后/实际释放/跳过/失败项」，逐项 [OK] 与 Top5 走 -Det 进磁盘日志
+            # （2026-12-03 反馈：点「清理缓存」后刷一大堆。这条路径一直漏了 -Brief，只有「清理并备份」带）
+            if ($kind -eq 'Clean') { Write-CleanerOutput $r.Output -Brief }
         else {
             foreach ($line in $r.Output) {
                 $s = [string]$line
@@ -3604,7 +3606,9 @@ function Invoke-Action([string]$kind) {
                 if (-not (Close-Edge)) { Write-Log 'Edge 没能完全关闭，已中止重试' 'err'; return }
                 Write-Log '重试…'
                 $r = Invoke-Ps $job.Script $job.Args
-                if ($kind -eq 'Clean') { Write-CleanerOutput $r.Output }
+            # Brief：界面只留「清理前/清理后/实际释放/跳过/失败项」，逐项 [OK] 与 Top5 走 -Det 进磁盘日志
+            # （2026-12-03 反馈：点「清理缓存」后刷一大堆。这条路径一直漏了 -Brief，只有「清理并备份」带）
+            if ($kind -eq 'Clean') { Write-CleanerOutput $r.Output -Brief }
                 else {
                     foreach ($line in $r.Output) {
                         $s2 = [string]$line
@@ -3833,7 +3837,10 @@ function Invoke-Check([bool]$silent = $false) {
     } else {
         Set-Busy $true '检查更新…'
     }
-    Write-Log '正在查询线上版本（后台进行；这段时间按钮暂时不可点）…'
+    # 静默检查（启动时的自动检查）**不禁用任何按钮**，所以提示语必须分叉 ——
+    # 原来两种情况共用一句"按钮暂时不可点"，用户点了清理缓存发现能点，会以为面板在撒谎（2026-12-03 反馈）
+    if ($silent) { Write-Log '正在后台查询线上版本（不影响操作）…' }
+    else { Write-Log '正在查询线上版本（完成前按钮暂时不可点）…' }
     $script:chkPs = [powershell]::Create()
     [void]$script:chkPs.AddScript($script:checkScript)
     $script:chkHandle = $script:chkPs.BeginInvoke()

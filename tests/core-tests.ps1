@@ -866,6 +866,16 @@ if (Want 'wire') {
     Assert-True 'zhcache' '换上游脚本后指纹失效' (-not (Test-ZhCacheFresh -WorkDir $zcWork -ZhDir $zcZh -EdgeDir $zcEd))
     Assert-True 'wire' '快路径判据已改用内容指纹（不再比 out.ps1 与上游的 mtime）' `
         (($epSrc -match 'Test-ZhCacheFresh') -and (-not ($epSrc -match 'LastWriteTime -ge \(Get-Item -LiteralPath \$upSrc')))
+    # 2026-12-03：启动时的自动检查更新**不禁用按钮**，所以提示语必须分叉 ——
+    # 原来两种情况共用「按钮暂时不可点」，用户点了清理缓存发现能点，以为面板在撒谎。
+    Assert-True 'wire' '静默检查与手动检查的提示语已分叉' `
+        (($epSrc -match '正在后台查询线上版本（不影响操作）') -and ($epSrc -match '正在查询线上版本（完成前按钮暂时不可点）'))
+    Assert-True 'wire' '静默分支只改提示文字、不调 Set-Busy（按钮不闪禁用态）' `
+        ($epSrc -match 'if \(\$silent\) \{' -and $epSrc -match '只更新右上角提示，不禁用任何按钮')
+    # 2026-12-03：「清理缓存」路径原来没带 -Brief，逐项 [OK] 与三组 Top5 全刷进界面（实测 21 行）。
+    # 现在三条清理输出（清理并备份 / 清理缓存 / 清理重试）统一走 -Brief。
+    Assert-True 'wire' '清理输出三条路径都带 -Brief（原来只有清理并备份带）' `
+        ([regex]::Matches($epSrc, 'Write-CleanerOutput \$r\w*\.Output -Brief').Count -eq 3)
 }
 
 # ---------------- 收尾 ----------------
