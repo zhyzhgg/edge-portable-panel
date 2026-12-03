@@ -12,3 +12,6 @@ zh-debloater/work/
 # 临时文件
 *.tmp
 _*.png
+
+# 打包产物（禁止进仓库）
+*.zip

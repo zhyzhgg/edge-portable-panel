@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -216,6 +216,10 @@ code {
 </style>
 </head>
 <body>
+<div id="EP-ARCHIVED-BANNER" style="position:sticky;top:0;z-index:9999;background:#7c2d12;color:#fff;padding:10px 16px;font:14px/1.6 'Segoe UI','Microsoft YaHei UI',sans-serif;border-bottom:2px solid #ea580c">
+<strong>已归档 · 仅反映 v1.4.7 时点</strong> —— 此后主链路已变动：<code>v1.4.11</code> 删除了 <code>Resolve-UpdateModePlan</code> 与 <code>Show-UpdateOptionsDialog</code>（更新流程改为沿用磁盘实测模式）；<code>v1.4.14</code> 又删除了 <code>Get-StorageCfg</code> / <code>Save-StorageCfg</code>（不再落盘 <code>storage-mode.json</code>）。<br>整体分层与数据流仍可参考，<strong>函数级节点已过时</strong>；重做版计划随 <code>v1.5.0</code> 一起出。
+</div>
+
 <main>
 
   <h1>便携 Edge 面板 v1.4.7 架构与判断逻辑全景图</h1>
