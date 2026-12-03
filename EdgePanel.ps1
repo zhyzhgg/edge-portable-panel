@@ -7,7 +7,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:panelVersion = '1.4.13'
+$script:panelVersion = '1.4.14'
 $script:panelUpdateRepo = 'zhyzhgg/edge-portable-panel'   # 自更新源（公开仓库 Releases）
 # 面板 EXE 的标准名：打包判定 / 恢复白名单 / 恢复提示三处共用，避免口径分裂
 $script:panelExeNameRe = '^(?i)(EdgePanel|Edge面板)\.exe$'
@@ -3981,7 +3981,7 @@ function Get-RealignLabel([string]$reason, [string]$inboxVer, [string]$deployedV
 }
 
 function Update-StorageLink {
-    # 「存储模式」行：模式取自**磁盘实测**（storage-mode.json 在多包并存时会串味，只当默认选项用）
+    # 「存储模式」行：模式取自**磁盘实测**（storage-mode.json 已不再写入读取，仅旧版本可能残留该文件）
     if (-not $script:lnkStorage) { return }
     $mode = 'unknown'
     try {
@@ -4414,7 +4414,6 @@ function Invoke-StorageModeApply {
                 & $step ('系统运行时复原未完成：' + $rr.reason)
             }
         }
-        Save-StorageCfg @{ mode = 'independent'; inboxVersion = '' }
         Write-Log '独立模式完成：便携包与系统 WebView2 各持一份真实副本' 'ok'
         $applied = $true
     }
@@ -4430,7 +4429,6 @@ function Invoke-StorageModeApply {
         if ($rr.ok) {
             Write-Log ('二合一完成：新硬链接 ' + $rr.linked + ' 个、已就绪 ' + $rr.alreadyLinked + ' 个' + $(if ($rr.locked -gt 0) { '、未替换 ' + $rr.locked + ' 个' } else { '' })) 'ok'
             & $step ('二合一：硬链接 ' + $rr.linked + ' 个、已就绪 ' + $rr.alreadyLinked + ' 个' + $(if ($rr.locked -gt 0) { '、未替换 ' + $rr.locked + ' 个（见日志）' } else { '' }))
-            Save-StorageCfg @{ mode = 'linked'; inboxVersion = '' }
             $applied = $true
         } else {
             Write-Log ('二合一未完成：' + $rr.reason) 'err'
@@ -4447,7 +4445,6 @@ function Invoke-StorageModeApply {
         if (-not $ri.ok) { Write-Log ('运行时三合一失败：' + $ri.reason) 'err'; return $false }
         Write-Log ('运行时已三合一：' + $ri.linked + ' 个文件指向系统组件') 'ok'
         & $step ('运行时三合一 ' + $ri.linked + ' 个文件')
-        Save-StorageCfg @{ mode = 'inbox'; inboxVersion = $ver }
         $applied = $true
     }
 
@@ -4688,7 +4685,6 @@ function Invoke-InboxAlignNoDownload([string]$Version, [string]$Why) {
     $r = Invoke-StorageModeChild -Mode 'inbox' -Opt $opt -KeepVersion $Version
     if ($r.ok) {
         Write-Log ('三合一已就绪（' + $Version + '，未下载任何文件）') 'ok'
-        Save-StorageCfg @{ mode = 'inbox'; inboxVersion = $Version }
     }
     Update-StatusAsync
     return [bool]$r.ok
@@ -4753,10 +4749,17 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
         # 占用口径（2026-12-03 修正）：独立模式原来写「约 1.08 GB」，实际是
         # 「便携程序 552 MB + 系统 WebView2 521 MB」，而系统那份本来就有、不算本次新增；
         # 空包根首次部署时 Data\ 还是空的 ⇒ 应报"程序瘦身后 + 长期含数据的量"两层。
-        $sizeTxt = switch ($storageMode) {
-            'inbox'  { '约 26 MB（与系统自带组件共用文件）' }
-            'linked' { '约 566 MB（与系统 WebView2 共用运行时）' }
-            default  { '约 555 MB（瘦身后；长期含用户数据通常 ≈ 1 GB）' }
+        # 占用口径（2026-12-03）：**必须区分"瘦身"与"不瘦身"** —— 两个更新按钮传的 $withSlim 不同，
+        # 以前共用一个数字，等于给「下载并部署」报了"瘦身后"的体积。
+        #   独立 + 瘦身 = 约 540 MB（本机实测 Edge\<ver> 全目录）
+        #   独立 + 不瘦身 = 约 976 MB（README 记录：上游包解出 976.7 MB）
+        # 二合一/三合一的"不瘦身"没有实测数据，只能给下界 + 「未瘦身」标注，不编数字。
+        $sizeTxt = if ($storageMode -eq 'inbox') {
+            if ($withSlim) { '约 26 MB（与系统自带组件共用文件）' } else { '约 26 MB 以上（未瘦身，实际更大）' }
+        } elseif ($storageMode -eq 'linked') {
+            if ($withSlim) { '约 566 MB（与系统 WebView2 共用运行时）' } else { '约 566 MB 以上（未瘦身，实际更大）' }
+        } else {
+            if ($withSlim) { '约 540 MB（瘦身后，不含数据）' } else { '约 976 MB（未瘦身，不含数据）' }
         }
         $actTxt = if ($isFresh) { '部署' } else { '更新' }
         # 正文只留「标签：值」四行；模式说明与被份说明降到灰色小字，避免长括号把正文折乱
@@ -4766,9 +4769,10 @@ function Invoke-UpdateNow([bool]$withSlim = $false, [switch]$ForceInbox) {
                    '预计占用：' + $sizeTxt + "`r`n"
         if ($withSlim) { $msgMain += "`r`n完成后会自动瘦身（删语言包等可再下的文件）。" + "`r`n" }
         $msgMain += "`r`n现在开始下载并" + $actTxt + "吗？"
-        $modeHint = if ($isFresh) { '首次部署默认独立；装完可在主界面「存储模式 · 切换」换成二合一 / 三合一以节省空间' }
-                    else { '沿用当前存储模式；要换档请点主界面「存储模式 · 切换」' }
-        if ($noteBk) { $modeHint += "`r`n" + $noteBk }
+        # 第一次部署**不留灰字区**（2026-12-03 用户定）：二合一/三合一都会改写系统 WebView2 的指向、有风险，
+        # 不在"部署"这个流程里主动引导；想省空间的高阶用户自己会去点「存储模式 · 切换」。
+        $modeHint = if ($isFresh) { '' } else { '沿用当前存储模式；要换档请点主界面「存储模式 · 切换」' }
+        if ($noteBk) { $modeHint = if ($modeHint) { $modeHint + "`r`n" + $noteBk } else { $noteBk } }
         if (-not (Show-DialogAsk ('在此目录' + $actTxt + '便携 Edge？') $msgMain ('开始' + $actTxt) '取消' -MutedText $modeHint)) {
             Write-Log ('已取消' + $actTxt)
             return
@@ -5145,11 +5149,6 @@ if (-not $script:updateBackupOk -and -not $dry -and -not $RunOnce) {
                     Write-Log '独立模式：不做联动（若原来已是链接/三合一，可用「存储模式」入口切回独立以复原真实副本）' 'warn'
                 }
                 $storageOk = $true
-            }
-            if ($storageOk) {
-                Save-StorageCfg @{ mode = $storageMode; inboxVersion = $(if ($storageMode -eq 'inbox') { $new } else { '' }) }
-            } else {
-                Write-Log '存储模式未按预期生效：配置保持原值，下次仍按上次成功的模式处理' 'warn'
             }
             if ($withSlim) {
                 Write-Log '更新完成，接着执行「一键瘦身 + 关闭组件更新」…'

@@ -101,7 +101,9 @@ try {
     # 这段"能复用就复用"其实一直没生效过。改比三输入文件的内容指纹（见 _Common.ps1）。
     $mapFile = Join-Path $here 'zh-CN.json'
     $transFile = Join-Path $here 'translate.ps1'
-    $reuse = Test-ZhCacheFresh -WorkDir $work -ZhDir $here -EdgeDir $edge
+    # 本轮刚 curl 拉到新的上游脚本（$good=$true）时一律重译 —— 指纹比的是 Edge\debloater-gui.ps1，
+    # 单独跑本脚本时那份没被覆盖，会比出"未变"而错误复用旧译文（经面板启动时走快路径，不受影响）。
+    $reuse = (-not $good) -and (Test-ZhCacheFresh -WorkDir $work -ZhDir $here -EdgeDir $edge)
     if ($reuse) {
         Log '复用上次的中文副本（词库 / 翻译脚本 / 上游脚本内容均未变）' 'Green'
     } else {

@@ -486,14 +486,6 @@ if (Want 'inbox') {
     $inboxSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\inbox.ps1'))
     Assert-Eq 'inbox' '$regOk 初始化出现 2 次（HardLinkSync + InboxAlign）' 2 ([regex]::Matches($inboxSrc, '\$regOk = \$true')).Count
 
-    # 存储模式配置：非法值回落 linked
-    Save-StorageCfg @{ mode = 'bogus'; inboxVersion = '' }
-    Assert-Eq 'inbox' '非法模式回落 linked' 'linked' (Get-StorageCfg).mode
-    Save-StorageCfg @{ mode = 'inbox'; inboxVersion = '1.2.3.4' }
-    $cfgBack = Get-StorageCfg
-    Assert-Eq 'inbox' '配置往返：mode' 'inbox' $cfgBack.mode
-    # 2026-12-01 清理：storage-mode.json 的 inboxVersion 只写不读，已停止落盘（读回空即为旧文件兼容路径）
-    Assert-Eq 'inbox' 'inboxVersion 死字段不再落盘' '' $cfgBack.inboxVersion
 }
 
 # =====================================================================
@@ -749,8 +741,8 @@ if (Want 'wire') {
         (($hostSrc -match 'IsHeadlessChild') -and ($hostSrc -match 'StorageRaise'))
     Assert-True 'wire' '单实例守卫确实调用了 IsHeadlessChild' ($hostSrc -match '!IsHeadlessChild\(args\)')
     Assert-True 'wire' '更新弹窗不再按 isAdmin 置灰' (-not ($epSrc -match '需以管理员身份运行（需写入系统 WebView2 目录）'))
-        Assert-True 'wire' '更新确认框：正文四行 + 模式提示降到灰色小字(-MutedText)' `
-            (($epSrc -match '预计占用：') -and ($epSrc -match '-MutedText \$modeHint') -and ($epSrc -match '首次部署默认独立') -and (-not ($epSrc -match '（沿用当前；要换档请点主界面')))
+        Assert-True 'wire' '更新确认框：正文四行 + 首次部署不留灰字区 + 占用按瘦身分叉' `
+            (($epSrc -match '预计占用：') -and ($epSrc -match '-MutedText \$modeHint') -and ($epSrc -match '\$modeHint = if \(\$isFresh\) \{ '''' \}') -and (-not ($epSrc -match '首次部署默认独立')) -and ($epSrc -match '约 540 MB（瘦身后，不含数据）') -and ($epSrc -match '约 976 MB（未瘦身，不含数据）'))
     Assert-True 'wire' '一键编译.bat 检查 7za.exe 且不再提 7zr' (($batSrc -match '7za\.exe') -and (-not ($batSrc -match '7zr\.exe')))
     Assert-True 'wire' 'Set-RuntimeRegistration 保留既有 name' ($ibSrc -match "GetValue\('name'")
 
@@ -768,7 +760,6 @@ if (Want 'wire') {
         (($ibSrc -notmatch '\$FallbackDir') -and ($ibSrc -notmatch '\$SkipRegistry'))
     Assert-True 'wire' 'EdgeUpdate 政策恢复能力有真实调用点（不再是死参数）' `
         (($ibSrc -match '\[switch\]\$Restore') -and ($epSrc -match 'Set-EdgeUpdateBlocked -Restore'))
-    Assert-True 'wire' 'storage-mode.json 不再写 inboxVersion 死字段' (-not ($ibSrc -match 'inboxVersion = \[string\]\$cfg\.inboxVersion'))
     Assert-True 'wire' '僵尸 RunOnce 分支已删' `
         ((-not ($epSrc -match "'BackupAll' \{ Invoke-CleanAndBackup")) -and (-not ($epSrc -match "'BackupForce'")) -and (-not ($epSrc -match "'BackupFullPanel'")))
     Assert-True 'wire' 'Host.cs 不再容忍 7zr.exe' (-not ($hostSrc -match '7zr\.exe'))

@@ -100,7 +100,7 @@ function Get-StorageModeQuick {
       .DESCRIPTION
         Get-EdgeStorageMode 会递归枚举版本目录（500+ 文件）确认"有没有链接"，用在后台刷新里能接受，
         但界面每次重绘都跑就太贵。这里只看三个代表文件（msedge.dll / resources.pak / icudtl.dat，
-        都在 29 文件清单里），判定顺序与全量版一致：
+        都在 28 文件清单里），判定顺序与全量版一致：
           · 任一文件是 SymbolicLink + 有 .inbox-link.json → inbox（三合一）
           · 任一文件是 SymbolicLink 但没有 marker         → unknown（链接来源不明）
           · 没有符号链接但有 HardLink                     → linked（二合一）
@@ -112,7 +112,7 @@ function Get-StorageModeQuick {
     $hasMarker = Test-Path -LiteralPath (Join-Path $verDir '.inbox-link.json')
     $sawHard = $false
     $sawPlain = $false
-    # 只看几个代表文件（都在 29 文件清单里），但判定顺序与全量版一致：
+    # 只看几个代表文件（都在 28 文件清单里），但判定顺序与全量版一致：
     # 符号链接存在才算三合一（marker 只是"链接来源已确认"的凭据），硬链接算二合一，其余算独立。
     foreach ($n in @('msedge.dll', 'resources.pak', 'icudtl.dat')) {
         $p = Join-Path $verDir $n
@@ -195,7 +195,7 @@ function Set-InboxSymlinks {
         [Parameter(Mandatory)][string]$SrcRoot,
         [Parameter(Mandatory)][string]$DstRoot,
         [Parameter(Mandatory)][string[]]$RelList,
-        [switch]$CreateMissing,   # 目标不存在时直接建链（运行时目录从零铺 29 个文件时用）
+        [switch]$CreateMissing,   # 目标不存在时直接建链（运行时目录从零铺 28 个文件时用）
         [string]$Version,
         [switch]$WhatIf
     )
@@ -355,7 +355,7 @@ function Set-RuntimeRegistration {
         把 WebView2 运行时注册到 Clients\{F3017226}（32 位视图，即 WOW6432Node）。需管理员。
       .DESCRIPTION
         WebView2Loader 只认注册表 pv 指向的版本目录 —— 面板侧部署/同步完若不同步写这里，
-        新目录里的 29 个链接形同虚设，系统仍加载旧版本或报"未安装 WebView2"。
+        新目录里的 28 个链接形同虚设，系统仍加载旧版本或报"未安装 WebView2"。
     #>
     param(
         [Parameter(Mandatory)][string]$Version,
@@ -432,7 +432,7 @@ function Test-SameHardLinkTarget {
 function Invoke-RuntimeHardLinkSync {
     <#
       .SYNOPSIS
-        二合一：把运行时版本目录的 29 个文件硬链接到便携 Edge 的同版本目录。
+        二合一：把运行时版本目录的 28 个文件硬链接到便携 Edge 的同版本目录。
       .DESCRIPTION
         目标在 Program Files ⇒ **需要管理员**（写入受保护目录）。
         关键文件（msedgewebview2.exe / msedge.dll / msedge_elf.dll / icudtl.dat / resources.pak）缺源时
@@ -556,7 +556,7 @@ function Invoke-RuntimeHardLinkSync {
 }
 
 function Invoke-RuntimeInboxAlign {
-    <# 三合一：把运行时版本目录的 29 个文件做成指向 WinSxS 组件目录的符号链接（需管理员；0 字节新增） #>
+    <# 三合一：把运行时版本目录的 28 个文件做成指向 WinSxS 组件目录的符号链接（需管理员；0 字节新增） #>
     param(
         [Parameter(Mandatory)][string]$Version,
         [string]$AppDir,
@@ -1291,24 +1291,3 @@ function Invoke-StorageDetach {
     return $res
 }
 
-function Get-StorageCfg {
-    <# 存储模式偏好：mode = independent | linked | inbox（默认 linked） #>
-    $cfg = @{ mode = 'linked'; inboxVersion = '' }
-    $f = Join-Path (Get-RuntimeCacheDir) 'storage-mode.json'
-    if (Test-Path -LiteralPath $f) {
-        try {
-            $o = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($o.mode -in @('independent', 'linked', 'inbox')) { $cfg.mode = [string]$o.mode }
-            if ($o.inboxVersion) { $cfg.inboxVersion = [string]$o.inboxVersion }
-        } catch { }
-    }
-    return $cfg
-}
-
-function Save-StorageCfg([hashtable]$cfg) {
-    try {
-        $m = if ($cfg.mode -in @('independent', 'linked', 'inbox')) { [string]$cfg.mode } else { 'linked' }
-        [ordered]@{ mode = $m; updated = (Get-Date).ToString('s') } |
-            ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Get-RuntimeCacheDir) 'storage-mode.json') -Encoding UTF8
-    } catch { Write-Log ('保存存储模式失败：' + $_.Exception.Message) 'warn' }
-}
