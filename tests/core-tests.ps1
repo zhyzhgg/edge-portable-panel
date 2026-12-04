@@ -393,6 +393,23 @@ if (Want 'cleaner') {
     Assert-True 'cleaner' 'Brief 保留「清理前」' (@($texts | Where-Object { $_ -like '清理前*' }).Count -eq 1) ($texts -join ' / ')
     Assert-True 'cleaner' 'Brief 保留「实际释放」' (@($texts | Where-Object { $_ -like '实际释放*' }).Count -eq 1) ($texts -join ' / ')
     Assert-True 'cleaner' 'Brief 过滤掉扩展 Top5 明细' (@($texts | Where-Object { $_ -like '*Bitwarden*' }).Count -eq 0) ($texts -join ' / ')
+    # 2026-12-03：-Brief 的白名单原来用裸前缀「清理后」，把 Show-Composition 的小标题也放进界面，
+    # 而它的 5 行明细（数字开头）早被 -Det 吞掉 ⇒ 界面上挂一行空标题。正则锚全角冒号后必须隐藏。
+    $lines2 = @(
+        '清理前：1200 MB ；Cache 0 MB'
+        '清理后：800 MB ；Cache 0 MB'
+        '实际释放：400 MB'
+        '清理后剩余构成（Top 5，受保护项不清理）'
+        '当前剩余构成（Top 5，受保护项不清理）'
+        '  253.8 MB  Default\Extensions   扩展本体'
+        '（想减少占用：扩展可在 edge://extensions 停用或卸载）'
+    )
+    $script:captured.Clear()
+    Write-CleanerOutput $lines2 -Brief
+    $texts2 = @($script:captured | ForEach-Object { $_.Text })
+    Assert-True 'cleaner' 'Brief 隐藏「剩余构成」小标题（不留空标题）' (@($texts2 | Where-Object { $_ -like '*剩余构成*' }).Count -eq 0) ($texts2 -join ' / ')
+    Assert-True 'cleaner' 'Brief 仍保留「清理后：」摘要行' (@($texts2 | Where-Object { $_ -like '清理后：*' }).Count -eq 1) ($texts2 -join ' / ')
+    Assert-True 'cleaner' 'Brief 保留「实际释放」且不含明细' ((@($texts2 | Where-Object { $_ -like '实际释放*' }).Count -eq 1) -and (@($texts2 | Where-Object { $_ -like '*253.8 MB*' }).Count -eq 0)) ($texts2 -join ' / ')
 }
 
 # =====================================================================
@@ -741,8 +758,8 @@ if (Want 'wire') {
         (($hostSrc -match 'IsHeadlessChild') -and ($hostSrc -match 'StorageRaise'))
     Assert-True 'wire' '单实例守卫确实调用了 IsHeadlessChild' ($hostSrc -match '!IsHeadlessChild\(args\)')
     Assert-True 'wire' '更新弹窗不再按 isAdmin 置灰' (-not ($epSrc -match '需以管理员身份运行（需写入系统 WebView2 目录）'))
-        Assert-True 'wire' '更新确认框：正文四行 + 首次部署不留灰字区 + 占用按瘦身分叉' `
-            (($epSrc -match '预计占用：') -and ($epSrc -match '-MutedText \$modeHint') -and ($epSrc -match '\$modeHint = if \(\$isFresh\) \{ '''' \}') -and (-not ($epSrc -match '首次部署默认独立')) -and ($epSrc -match '约 540 MB（瘦身后，不含数据）') -and ($epSrc -match '约 976 MB（未瘦身，不含数据）'))
+    Assert-True 'wire' '更新确认框：正文四行 + 首次部署不留灰字区 + 占用按瘦身分叉' `
+        (($epSrc -match '预计占用：') -and ($epSrc -match '-MutedText \$modeHint') -and ($epSrc -match '\$modeHint = if \(\$ForceInbox\) \{') -and ($epSrc -match 'elseif \(\$isFresh\) \{ '''' \}') -and (-not ($epSrc -match '首次部署默认独立')) -and ($epSrc -match '约 540 MB（瘦身后，不含数据）') -and ($epSrc -match '约 976 MB（未瘦身，不含数据）'))
     Assert-True 'wire' '一键编译.bat 检查 7za.exe 且不再提 7zr' (($batSrc -match '7za\.exe') -and (-not ($batSrc -match '7zr\.exe')))
     Assert-True 'wire' 'Set-RuntimeRegistration 保留既有 name' ($ibSrc -match "GetValue\('name'")
 
@@ -867,6 +884,55 @@ if (Want 'wire') {
     # 现在三条清理输出（清理并备份 / 清理缓存 / 清理重试）统一走 -Brief。
     Assert-True 'wire' '清理输出三条路径都带 -Brief（原来只有清理并备份带）' `
         ([regex]::Matches($epSrc, 'Write-CleanerOutput \$r\w*\.Output -Brief').Count -eq 3)
+    # 2026-12-03：装过站点应用的警告实测为误导（功能正常），整块删除；空包根文案统一成「部署并瘦身」；
+    # 策略管理在缺便携 Edge 时必须给可见反馈（原来 run-zh 隐藏启动、只把错误写进 launch.log，用户只看到没反应）。
+    Assert-True 'wire' '站点应用（PWA 未登记）警告已整块删除' `
+        ((-not ($epSrc -match 'Test-PwaRegistrationGap')) -and (-not ($epSrc -match 'edge://apps')) -and (-not ($epSrc -match 'pwaGapChecked')))
+    Assert-True 'wire' '空包根提示统一为「部署并瘦身」（不再指向不存在的按钮）' `
+        ((-not ($epSrc -match '点「更新并瘦身」就地')) -and (-not ($epSrc -match '点「更新并瘦身」装一套')) -and ($epSrc -match '点「部署并瘦身」就地装一套完整的便携包'))
+    Assert-True 'wire' '策略管理缺便携 Edge 时前置拦截并给可见提示' `
+        (($epSrc -match '策略管理无法启动') -and ($epSrc -match '还没有便携 Edge') -and ($epSrc -match 'Join-Path \$edgeRoot ''msedge\.exe'''))
+    # v1.4.11 删掉三档选择框后，「点『更新并瘦身』选三合一」这类旧交互话术必须消失。
+    Assert-True 'wire' '三合一不可用提示不再提「选三合一」旧交互' `
+        ((-not ($epSrc -match '选三合一')) -and ($epSrc -match '不支持降级'))
+    # 2026-12-03：纯提示框不该摆两个功能相同的按钮。Add-DialogFooter 现支持「cancelText 传空 = 单按钮」，
+    # 三个纯提示（还没有便携 Edge / 无法在非空目录部署 / 三合一取包失败）都改成单按钮「知道了」。
+    Assert-True 'wire' 'Add-DialogFooter 支持单按钮（取消为空则不建按钮）' `
+        ($epSrc.Contains('$btnCancel = $null') -and $epSrc.Contains('if ($cancelText) { $btnCancel = New-DialogBtn'))
+    # 2026-12-04：Invoke-Packer 必须【无条件】重定向 stdin。
+    # 不重定向时 7za 继承调用方 stdin；面板隐藏启动时那是打开着的管道，
+    # 加密包会一直等密码，卡满 timeoutSec（默认 600s）——表现为「点校验备份没反应、弹窗关不掉」。
+    $sysSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\system.ps1'))
+    $pkgSrc  = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\core\pkg.ps1'))
+    Assert-True 'wire' 'Invoke-Packer 无条件重定向 stdin（修加密包卡死）' `
+        (($sysSrc.Contains('$psi.RedirectStandardInput = $true')) -and (-not ($sysSrc.Contains('if ($stdinPw) { $psi.RedirectStandardInput'))))
+    Assert-True 'wire' '纯提示框不再出现「知道了 + 关闭」双按钮' `
+        (-not ($epSrc.Contains('''知道了'' ''关闭''')))
+    Assert-True 'wire' '策略管理拦截文案把 chrome++.ini 后置' `
+        ($epSrc.Contains('便携包的配置文件定位策略注册表键（chrome++.ini）') -and (-not ($epSrc.Contains('便携包的 chrome++.ini 定位策略注册表键'))))
+    # 2026-12-04：v1.4.11 砍掉更新弹窗后留下的死胡同 —— localVer < inboxVer < 线上最新版 时，
+    # 「三合一」被置灰并提示"先用「更新并瘦身」升到该版本"；但更新拉的是线上最新版，
+    # 一点就冲过头变成 localVer > inboxVer，被"不支持降级"永久锁死。现在改为允许选 + 精准下载 inboxVer。
+    Assert-True 'wire' 'vL<vI 不再置灰三合一（改标记 InboxNeedsUpdate）' `
+        (($epSrc.Contains('$st.InboxNeedsUpdate = $true')) -and (-not ($epSrc.Contains('$st.InboxNewer'))))
+    Assert-True 'wire' 'vL<vI 的提示不再误导去点「更新并瘦身」' `
+        (($epSrc.Contains('不升到线上最新版')) -and (-not ($epSrc.Contains('先用「更新并瘦身」升到该版本'))))
+    Assert-True 'wire' '切换三合一时按需精准下载（-ForceInbox + 瘦身）' `
+        (($epSrc.Contains('$Mode -eq ''inbox'' -and $st.InboxNeedsUpdate')) -and ($epSrc.Contains('Invoke-UpdateNow $true -ForceInbox')))
+    Assert-True 'wire' '-ForceInbox 下 storageMode 锁为 inbox（不再沿用当前模式）' `
+        ($epSrc.Contains('$storageMode = if ($ForceInbox) { ''inbox'' } else { $curModeNow }'))
+    # 2026-12-04 加固：三合一版本闸原来只在 UI 入口把着，底层 Invoke-StorageModeApply 自己不校验 ——
+    # -RunOnce StorageMode 或将来新增的入口都能绕过，造出「便携版 158 + 链接指向 WinSxS 154」的混版。
+    # core\inbox.ps1 L320 / L575 两个对齐函数本来就有同款校验，缺的是外层编排函数。
+    Assert-True 'wire' 'Invoke-StorageModeApply 有三合一版本硬校验' `
+        (($epSrc.Contains('$inboxNow = Get-InboxInfo')) -and ($epSrc.Contains('$ver -ne [string]$inboxNow.version')))
+    Assert-True 'wire' '版本不匹配时拒绝建链并写错误日志' `
+        ($epSrc.Contains('三合一被拒绝：便携版 '))
+    # 2026-12-04：wdag.dll 按 Lite 作者包取舍删除（本机 20 进程 / 239 模块实测未加载）
+    Assert-True 'wire' 'EdgeTune 删项清单含 wdag.dll' `
+        ($tuneSrc.Contains('wdag.dll'))
+    Assert-True 'wire' 'wdag.dll 不在 28 文件清单、也不在必需件/功能件' `
+        ((-not ($ibSrc.Contains('wdag'))) -and (-not ($pkgSrc.Contains('wdag'))))
 }
 
 # ---------------- 收尾 ----------------

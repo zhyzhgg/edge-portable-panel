@@ -52,7 +52,10 @@ function Write-CleanerOutput([object[]]$lines, [switch]$Brief) {
             if ([string]::IsNullOrWhiteSpace($s)) { $inSection = $false; continue }
             $s = $s -replace '^\s+', ''
             if ($Brief) {
-                if ($s -match '^(清理前|清理后|实际释放|\[跳过\]|失败项)') { Write-Log $s }
+                # 必须锚上全角冒号：裸前缀「清理后」会把 Show-Composition 的小标题
+                # 「清理后剩余构成（Top 5，受保护项不清理）」也收进来，界面上就挂一行空标题，
+                # 明细行（数字开头）却已被 -Det 吞掉（2026-12-03 用户实测发现）。
+                if ($s -match '^(清理[前后]：|实际释放：|\[跳过\]|失败项)') { Write-Log $s }
                 else { Write-Log $s 'info' -Det }
                 continue
             }

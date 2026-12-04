@@ -89,6 +89,11 @@ $fileTargets = @(
     # 浏览器本体不受影响。我们跟进同一取舍（2026-12-02）；系统侧那份不动，所以 WebView2 宿主应用无感。
     # 注意：它已随 v1.4.11 移出共享清单（29→28），二合一时不会被当共享项处理。
     'onnxruntime.dll'
+    # 2026-12-04：Windows Defender Application Guard 组件，Lite 作者包也已删它。
+    # 判据：本机 20 个 msedge 进程 / 239 个模块实测未加载；不在 28 文件运行时清单，
+    # 也不在 essentialRequired / essentialFeature，删掉不触发缺件告警。
+    # 若日后要用 Application Guard（企业隔离沙箱），需从上游包恢复此文件。
+    'wdag.dll'
 )
 
 $globTargets = @(

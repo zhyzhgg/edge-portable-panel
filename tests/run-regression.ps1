@@ -404,6 +404,44 @@ function Test-ScenarioEmptyDeployMode {
     Assert-True $sc '空包根 + -WithUpdate → 二合一可用' ($r.Log -match 'CanLinked=True') ''
     Assert-True $sc '空包根 + -WithUpdate → 三合一可用' ($r.Log -match 'CanInbox=True') ''
     Assert-True $sc '空包根模式标为 none（不是 unknown）' ($r.Log -match 'Mode=none') ''
+    Assert-True $sc 'ModeState 报出 InboxNeedsUpdate（vL<vI 时切三合一的判据）' ($r.Log -match 'InboxNeedsUpdate=') ''
+}
+
+function Test-ScenarioInboxNeedsUpdate {
+    # 三合一入口死胡同回归（2026-12-04）：localVer < inboxVer 时，「存储模式 · 切换」必须允许选三合一，
+    # 且标记 InboxNeedsUpdate（确认后走 -ForceInbox 精准下载 inbox 版本，而不是去点「更新并瘦身」冲过头）。
+    # 造法：用系统 notepad.exe 冒充 msedge.exe —— 只为让 Get-LocalVersion 读到 ProductVersion，
+    # 它必然远低于本机 inbox 版本，从而落进 vL < vI 分支。不写注册表、不建链接、不下载。
+    $sc = 'inbox-needsupdate'
+    $pkg = Join-Path $workRoot 'oldpkg\pkg'
+    $edge = Join-Path $pkg 'Edge'
+    New-Item -ItemType Directory -Force -Path $edge | Out-Null
+    $probe = 'C:\Windows\System32\notepad.exe'
+    if (-not (Test-Path -LiteralPath $probe)) { Add-Result $sc '缺 notepad.exe，跳过' $true ''; return }
+    Copy-Item -LiteralPath $probe -Destination (Join-Path $edge 'msedge.exe') -Force
+    Set-Content -LiteralPath (Join-Path $edge 'chrome++.ini') -Value "[general]`r`ncommand_line=--no-first-run`r`n" -Encoding ASCII
+    $ver = '1.0.0.1'
+    $vd = Join-Path $edge $ver
+    New-Item -ItemType Directory -Force -Path $vd | Out-Null
+    Set-Content -LiteralPath (Join-Path $vd 'msedge.dll') -Value ('x' * 64) -Encoding ASCII
+
+    $rt = Join-Path $workRoot 'oldpkg\rt'
+    $r = Invoke-Panel 'ModeState' $pkg $rt
+    Assert-True $sc 'ModeState 退出码=0' ($r.Code -eq 0) ('实际 ' + $r.Code)
+    $localVer = (Get-Item (Join-Path $edge 'msedge.exe')).VersionInfo.ProductVersion
+    $vL = $null; $vI = $null
+    $hasInbox = [version]::TryParse([string]$localVer, [ref]$vL)
+    $mInbox = [regex]::Match([string]$r.Log, 'InboxVer=(\d+\.\d+\.\d+\.\d+)')
+    if ($mInbox.Success) { [void][version]::TryParse($mInbox.Groups[1].Value, [ref]$vI) }
+    if (-not ($hasInbox -and $vI -and ($vL -lt $vI))) {
+        # 本机 inbox 版本极旧时（不可能，但留退路）不误判
+        Add-Result $sc '本机 inbox 版本不低于假包版本，跳过' $true ('local=' + $localVer)
+        return
+    }
+    Assert-True $sc '切换弹窗：vL<vI 时允许选三合一（CanInbox=True）' ($r.Log -match '切换弹窗判定：CanInbox=True') ''
+    Assert-True $sc '切换弹窗：vL<vI 时标记 InboxNeedsUpdate=True' ($r.Log -match '切换弹窗判定：.*InboxNeedsUpdate=True') ''
+    Assert-True $sc '提示语点明「不升到线上最新版」' ($r.Log -match '不升到线上最新版') ''
+    if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Test-ScenarioFreshCrossVolume {
     # 首次部署 + 跨卷（包根在 D:、系统在 C:）：v1.4.11 起更新不再弹"选存储模式"，
@@ -489,6 +527,7 @@ $scenarios = [ordered]@{
     'backup'  = { Test-ScenarioBackup }
     'refresh' = { Test-ScenarioRefresh }
     'emptydep' = { Test-ScenarioEmptyDeployMode }
+    'inboxneed' = { Test-ScenarioInboxNeedsUpdate }
     'crossvol' = { Test-ScenarioFreshCrossVolume }
     'paths'   = { Test-ScenarioSpecialPaths }
     'encrypted' = { Test-ScenarioEncrypted }

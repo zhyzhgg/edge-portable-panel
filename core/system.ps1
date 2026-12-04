@@ -58,12 +58,15 @@ function Invoke-Packer([string]$packer, [string[]]$argList, [string]$workDir, [s
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    if ($stdinPw) { $psi.RedirectStandardInput = $true }
+    # 无论有没有密码都必须重定向 stdin（2026-12-04 实测修）：
+    # 不重定向时 7za 继承调用方的 stdin；面板隐藏启动时那是个打开着的管道，
+    # 加密包会一直等密码输入，卡满 timeoutSec（默认 600 秒）才被强杀。
+    # 外部症状就是「点校验备份没反应，且弹窗关不掉」——Invoke-UiPump 仍在泵消息，
+    # 控件看着能点，但 ShowDialog 等不到这个事件处理器返回。
+    # 重定向后：有密码写入一行，没密码直接 Close()（EOF），7za 立即以 255 退出。
+    $psi.RedirectStandardInput = $true
     $p = [System.Diagnostics.Process]::Start($psi)
-    if ($stdinPw) {
-        try { $p.StandardInput.WriteLine($stdinPw); $p.StandardInput.Flush() } catch { }
-        try { $p.StandardInput.Close() } catch { }
-    }
+    try { if ($stdinPw) { $p.StandardInput.WriteLine($stdinPw) }; $p.StandardInput.Close() } catch { }
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     $sw7 = [Diagnostics.Stopwatch]::StartNew()
